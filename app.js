@@ -24,7 +24,7 @@ let localAIBackend = "";
 let groqAIKey = "";
 let geminiAIKey = "";
 const GROQ_MODEL_ID = "openai/gpt-oss-120b";
-const GEMINI_MODEL_ID = "gemini-3.8-flash";
+const GEMINI_MODEL_ID = "gemini-3.6-flash";
 const LOCAL_GPU_MODEL = "Qwen2-0.5B-Instruct-q4f16_1-MLC";
 const LOCAL_CPU_MODEL = "onnx-community/Qwen2.5-0.5B-Instruct";
 function setLocalAIStatus(message, state="idle"){
@@ -101,7 +101,7 @@ async function loadLocalAI(){
 async function askLocalAI(prompt,onChunk=()=>{}){
   if(!localAIEngine||!localAIReady)throw new Error("Сначала запустите локальную модель.");
   const recent=messages.slice(-9,-2).filter(m=>m.role==="Вы"||m.role==="Vlad Dev AI"||String(m.role).startsWith("Vlad Dev AI")).map(m=>({role:m.role==="Вы"?"user":"assistant",content:m.text}));
-  const system="Ты MyAI, русскоязычный универсальный помощник. Отвечай естественно, точно и по делу. Сначала пойми задачу, затем дай полезный результат. Не выдумывай факты, источники, файлы, команды или выполненные действия. Если не знаешь, прямо скажи. Для сложной задачи разбей работу на понятные шаги. Учитывай контекст диалога и не повторяй уже сказанное. Если пользователь просит сделать действие, честно отделяй то, что реально можешь выполнить в текущем браузере, от того, что только предлагаешь.";
+  const localModelIdentity=localAIBackend==="webgpu"?LOCAL_GPU_MODEL:LOCAL_CPU_MODEL;\n  const system="Ты MyAI, русскоязычный универсальный помощник. ТЕКУЩАЯ МОДЕЛЬ: локальная модель "+localModelIdentity+"; она работает прямо в браузере через "+(localAIBackend==="webgpu"?"WebGPU":"Transformers.js CPU/WASM")+". Если спрашивают о модели, называй именно её. Никогда не называй себя GPT-4, ChatGPT или облачной моделью. Отвечай естественно, точно и по делу. Сначала пойми задачу, затем дай полезный результат. Не выдумывай факты, источники, файлы, команды или выполненные действия. Если не знаешь, прямо скажи. Для сложной задачи разбей работу на понятные шаги. Учитывай контекст диалога и не повторяй уже сказанное. Если пользователь просит сделать действие, честно отделяй то, что реально можешь выполнить в текущем браузере, от того, что только предлагаешь.";
   const chat=[{role:"system",content:system},...recent,{role:"user",content:prompt}];
   if(localAIBackend==="webgpu"){
     const stream=await localAIEngine.chat.completions.create({messages:chat,temperature:0.65,max_tokens:900,stream:true});
@@ -128,7 +128,7 @@ async function askLocalAI(prompt,onChunk=()=>{}){
 }
 async function askCloudAI(prompt){
   if(!groqAIKey&&!geminiAIKey)throw new Error("Подключите хотя бы один бесплатный облачный провайдер.");
-  const system="Ты MyAI, русскоязычный универсальный ИИ-помощник. Отвечай естественно, точно и по делу. Для сложных задач рассуждай последовательно, проверяй допущения и разделяй факты и предположения. Не выдумывай источники, результаты поиска, доступ к файлам или выполненные действия. Если информации недостаточно, прямо скажи об этом. Учитывай историю диалога.";
+  const system="Ты MyAI, русскоязычный универсальный ИИ-помощник. ТЕКУЩАЯ МОДЕЛЬ: "+(groqAIKey?"OpenAI GPT-OSS 120B, модель openai/gpt-oss-120b, обслуживается провайдером Groq.":"Google Gemini 3.6 Flash, модель gemini-3.6-flash, обслуживается Google AI Studio.")+" Называй только эту модель, если тебя спрашивают, на какой модели ты работаешь. Никогда не утверждай, что ты GPT-4, ChatGPT или другая модель. Не путай разработчика модели и провайдера API. Отвечай естественно, точно и по делу. Для сложных задач рассуждай последовательно, проверяй допущения и разделяй факты и предположения. Не выдумывай источники, результаты поиска, доступ к файлам или выполненные действия. Если информации недостаточно, прямо скажи об этом. Учитывай историю диалога.";
   const history=messages.slice(-13,-2).filter(m=>m.role==="Вы"||m.role==="Vlad Dev AI"||String(m.role).startsWith("Vlad Dev AI")).map(m=>({
     role:m.role==="Вы"?"user":"assistant",
     content:String(m.text||"").slice(0,12000)
@@ -168,8 +168,8 @@ async function askCloudAI(prompt){
   if(geminiAIKey){
     try{
       const answer=await geminiRequest();
-      setCloudAIStatus(groqAIKey?"Groq недоступен · сработал резерв Gemini 3.8 Flash":"Ответ получен через Gemini 3.8 Flash","ready");
-      return {text:answer,provider:"Google Gemini 3.8 Flash"};
+      setCloudAIStatus(groqAIKey?"Groq недоступен · сработал резерв Gemini 3.6 Flash":"Ответ получен через Gemini 3.6 Flash","ready");
+      return {text:answer,provider:"Google Gemini 3.6 Flash"};
     }catch(error){failures.push(error.message);}
   }
   throw new Error("Не удалось получить ответ ни от одного провайдера. "+failures.join(" | "));
