@@ -129,7 +129,7 @@ async function askLocalAI(prompt,onChunk=()=>{}){
 async function askCloudAI(prompt){
   if(!groqAIKey&&!geminiAIKey)throw new Error("Подключите хотя бы один бесплатный облачный провайдер.");
   const system="Ты MyAI, русскоязычный универсальный ИИ-помощник. Отвечай естественно, точно и по делу. Для сложных задач рассуждай последовательно, проверяй допущения и разделяй факты и предположения. Не выдумывай источники, результаты поиска, доступ к файлам или выполненные действия. Если информации недостаточно, прямо скажи об этом. Учитывай историю диалога.";
-  const history=messages.slice(-13,-1).filter(m=>m.role==="Вы"||m.role==="Vlad Dev AI"||String(m.role).startsWith("Vlad Dev AI")).map(m=>({
+  const history=messages.slice(-13,-2).filter(m=>m.role==="Вы"||m.role==="Vlad Dev AI"||String(m.role).startsWith("Vlad Dev AI")).map(m=>({
     role:m.role==="Вы"?"user":"assistant",
     content:String(m.text||"").slice(0,12000)
   }));
