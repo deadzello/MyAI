@@ -21,8 +21,10 @@ let localAIWasStopped = false;
 let localAIBackend = "";
 
 /* Optional cloud model: key is memory-only and never persisted. */
-let cloudAIKey = "";
-const CLOUD_MODEL_ID = "openai/gpt-oss-120b";
+let groqAIKey = "";
+let geminiAIKey = "";
+const GROQ_MODEL_ID = "openai/gpt-oss-120b";
+const GEMINI_MODEL_ID = "gemini-3.8-flash";
 const LOCAL_GPU_MODEL = "Qwen2-0.5B-Instruct-q4f16_1-MLC";
 const LOCAL_CPU_MODEL = "onnx-community/Qwen2.5-0.5B-Instruct";
 function setLocalAIStatus(message, state="idle"){
@@ -125,36 +127,52 @@ async function askLocalAI(prompt,onChunk=()=>{}){
   return answer||"Модель не вернула текстовый ответ.";
 }
 async function askCloudAI(prompt){
-  if(!cloudAIKey)throw new Error("Сначала добавьте ключ Groq.");
+  if(!groqAIKey&&!geminiAIKey)throw new Error("Подключите хотя бы один бесплатный облачный провайдер.");
   const system="Ты MyAI, русскоязычный универсальный ИИ-помощник. Отвечай естественно, точно и по делу. Для сложных задач рассуждай последовательно, проверяй допущения и разделяй факты и предположения. Не выдумывай источники, результаты поиска, доступ к файлам или выполненные действия. Если информации недостаточно, прямо скажи об этом. Учитывай историю диалога.";
   const history=messages.slice(-13,-1).filter(m=>m.role==="Вы"||m.role==="Vlad Dev AI"||String(m.role).startsWith("Vlad Dev AI")).map(m=>({
     role:m.role==="Вы"?"user":"assistant",
     content:String(m.text||"").slice(0,12000)
   }));
-  const response=await fetch("https://api.groq.com/openai/v1/chat/completions",{
-    method:"POST",
-    headers:{
-      "Authorization":"Bearer "+cloudAIKey,
-      "Content-Type":"application/json",
-    },
-    body:JSON.stringify({
-      model:CLOUD_MODEL_ID,
-      messages:[{role:"system",content:system},...history,{role:"user",content:prompt}],
-      temperature:0.6,
-      max_tokens:2500
-    })
-  });
-  const result=await response.json().catch(()=>({}));
-  if(!response.ok){
-    const detail=result?.error?.message||result?.message||("HTTP "+response.status);
-    if(response.status===401)throw new Error("Groq отклонил ключ. Проверьте его в настройках облачного ИИ.");
-    if(response.status===402)throw new Error("Проверьте доступность модели и статус бесплатного аккаунта Groq.");
-    if(response.status===429)throw new Error("Достигнут бесплатный лимит Groq. Подождите сброса квоты или проверьте лимиты аккаунта.");
-    throw new Error("Ошибка облачной модели: "+detail);
+  const groqRequest=async()=>{
+    const response=await fetch("https://api.groq.com/openai/v1/chat/completions",{
+      method:"POST",
+      headers:{"Authorization":"Bearer "+groqAIKey,"Content-Type":"application/json"},
+      body:JSON.stringify({model:GROQ_MODEL_ID,messages:[{role:"system",content:system},...history,{role:"user",content:prompt}],temperature:0.6,max_tokens:2500})
+    });
+    const result=await response.json().catch(()=>({}));
+    if(!response.ok)throw new Error("Groq HTTP "+response.status+": "+(result?.error?.message||result?.message||"ошибка запроса"));
+    const answer=result?.choices?.[0]?.message?.content;
+    if(typeof answer!=="string"||!answer.trim())throw new Error("Groq не вернул текстовый ответ.");
+    return answer.trim();
+  };
+  const geminiRequest=async()=>{
+    const contents=[...history.map(m=>({role:m.role==="assistant"?"model":"user",parts:[{text:m.content}]})),{role:"user",parts:[{text:prompt}]}];
+    const response=await fetch("https://generativelanguage.googleapis.com/v1beta/models/"+GEMINI_MODEL_ID+":generateContent?key="+encodeURIComponent(geminiAIKey),{
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({systemInstruction:{parts:[{text:system}]},contents,generationConfig:{temperature:0.6,maxOutputTokens:2500}})
+    });
+    const result=await response.json().catch(()=>({}));
+    if(!response.ok)throw new Error("Gemini HTTP "+response.status+": "+(result?.error?.message||"ошибка запроса"));
+    const answer=result?.candidates?.[0]?.content?.parts?.map(part=>part.text||"").join("").trim();
+    if(!answer)throw new Error("Gemini не вернул текстовый ответ.");
+    return answer;
+  };
+  const failures=[];
+  if(groqAIKey){
+    try{
+      const answer=await groqRequest();
+      setCloudAIStatus("Ответ получен через Groq · GPT-OSS 120B","ready");
+      return {text:answer,provider:"Groq · GPT-OSS 120B"};
+    }catch(error){failures.push(error.message);}
   }
-  const answer=result?.choices?.[0]?.message?.content;
-  if(typeof answer!=="string"||!answer.trim())throw new Error("Модель не вернула текстовый ответ.");
-  return answer.trim();
+  if(geminiAIKey){
+    try{
+      const answer=await geminiRequest();
+      setCloudAIStatus(groqAIKey?"Groq недоступен · сработал резерв Gemini 3.8 Flash":"Ответ получен через Gemini 3.8 Flash","ready");
+      return {text:answer,provider:"Google Gemini 3.8 Flash"};
+    }catch(error){failures.push(error.message);}
+  }
+  throw new Error("Не удалось получить ответ ни от одного провайдера. "+failures.join(" | "));
 }
 function setCloudAIStatus(message,state="idle"){
   const status=$("#cloud-ai-status"),indicator=$("#cloud-ai-indicator");
@@ -164,17 +182,24 @@ function setCloudAIStatus(message,state="idle"){
 $("#save-cloud-key")?.addEventListener("click",()=>{
   const field=$("#cloud-ai-key"),value=field?.value.trim()||"";
   if(!value){setCloudAIStatus("Вставьте ключ Groq.","error");return;}
-  if(!/^gsk_[A-Za-z0-9_-]+$/.test(value)){setCloudAIStatus("Формат ключа не похож на Groq API key (обычно начинается с gsk_). Проверьте скопированный ключ.","error");return;}
-  cloudAIKey=value;
-  field.value="";
-  $("#forget-cloud-key").disabled=false;
-  setCloudAIStatus("Ключ принят и хранится только в памяти этой вкладки. Модель: GPT-OSS 120B через Groq.","ready");
+  if(!/^gsk_[A-Za-z0-9_-]+$/.test(value)){setCloudAIStatus("Неверный формат ключа Groq. Обычно он начинается с gsk_.","error");return;}
+  groqAIKey=value;field.value="";
+  $("#forget-cloud-key").disabled=!(groqAIKey||geminiAIKey);
+  setCloudAIStatus("Groq подключён. Gemini будет резервным провайдером, если его ключ добавлен.","ready");
+});
+$("#save-gemini-key")?.addEventListener("click",()=>{
+  const field=$("#gemini-ai-key"),value=field?.value.trim()||"";
+  if(!value){setCloudAIStatus("Вставьте ключ Google AI Studio.","error");return;}
+  if(value.length<20||!/^[A-Za-z0-9_-]+$/.test(value)){setCloudAIStatus("Проверьте формат ключа Google AI Studio.","error");return;}
+  geminiAIKey=value;field.value="";
+  $("#forget-cloud-key").disabled=!(groqAIKey||geminiAIKey);
+  setCloudAIStatus("Gemini подключён. При сбое Groq MyAI переключится на Google.","ready");
 });
 $("#forget-cloud-key")?.addEventListener("click",()=>{
-  cloudAIKey="";
-  const field=$("#cloud-ai-key");if(field)field.value="";
+  groqAIKey="";geminiAIKey="";
+  ["#cloud-ai-key","#gemini-ai-key"].forEach(selector=>{const field=$(selector);if(field)field.value="";});
   $("#forget-cloud-key").disabled=true;
-  setCloudAIStatus("Ключ удалён из памяти вкладки.","idle");
+  setCloudAIStatus("Все облачные ключи удалены из памяти вкладки.","idle");
 });
 
 function stopLocalAI(){
@@ -437,14 +462,14 @@ $("#task-form").addEventListener("submit",async e=>{
   }
   messages.push({role:"Вы",text:value});
   if(!supabase || !currentSession){
-    if(cloudAIKey){
+    if(groqAIKey||geminiAIKey){
       messages.push({role:"Vlad Dev AI",text:"Облачный ИИ обрабатывает запрос…"});renderMessages();
       localAIGenerating=true;localAIWasStopped=false;$("#stop-local-ai").hidden=false;
       try{
-        const answer=await askCloudAI(value);
-        messages[messages.length-1]={role:"Vlad Dev AI",text:answer};
-        task.detail="Ответ получен через Groq · GPT-OSS 120B";task.status="done";save();renderTasks();
-        $("#ai-result-panel").hidden=false;$("#ai-result").textContent=answer;
+        const result=await askCloudAI(value);
+        messages[messages.length-1]={role:"Vlad Dev AI",text:result.text};
+        task.detail="Ответ получен · "+result.provider;task.status="done";save();renderTasks();
+        $("#ai-result-panel").hidden=false;$("#ai-result").textContent=result.text;
       }catch(error){messages[messages.length-1]={role:"Vlad Dev AI",text:"Ошибка облачного ИИ: "+error.message};task.detail="Ошибка облачного ИИ";task.status="failed";save();renderTasks();}
       finally{localAIGenerating=false;$("#stop-local-ai").hidden=true;renderMessages();}
     }else if(localAIEngine && localAIReady){
