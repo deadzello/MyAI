@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0a0e17">
+  <meta name="description" content="Vlad Dev AI — персональный ИИ-агент для вопросов, исследований, задач и разработки.">
+  <title>Vlad Dev AI</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="#" aria-label="Vlad Dev AI">
+        <span class="brand-mark">V</span><span><b>VLAD DEV AI</b><small>ЛИЧНЫЙ ИИ-АГЕНТ</small></span>
+      </a>
+      <div class="workspace"><small>РАБОЧЕЕ ПРОСТРАНСТВО</small><b>Личный кабинет</b><span>Персональный агент</span></div>
+      <small class="nav-caption">РАБОТА</small>
+      <nav class="nav" aria-label="Основная навигация">
+        <button class="nav-item active" data-view="overview">◫ <span>Обзор</span></button>
+        <button class="nav-item" data-view="tasks">☷ <span>Задачи</span><i id="task-count">3</i></button>
+        <button class="nav-item" data-view="chat">▤ <span>Чат с агентом</span></button>
+        <button class="nav-item" data-view="projects">⌘ <span>Проекты</span></button>
+      </nav>
+      <div class="sidebar-bottom"><div class="agent-status"><span class="status-dot"></span><span><b>Локальный режим</b><small>Интеграции не подключены</small></span></div><div class="profile"><span class="avatar">V</span><span><b>Владелец</b><small>Личное пространство</small></span></div></div>
+    </aside>
+    <main class="main">
+      <header class="topbar"><span>Рабочее пространство <b>/ <span id="crumb">Обзор</span></b></span><span class="top-status"><i></i> Локальный режим</span></header>
+      <section class="content">
+        <section class="view active" id="view-overview">
+          <div class="hero"><div><span class="eyebrow">✦ ВАШ УНИВЕРСАЛЬНЫЙ ИИ-ПОМОЩНИК</span><h1>Создаём. Проверяем.<br><em>Доводим до результата.</em></h1><p>Один агент для повседневных вопросов, анализа, исследований и разработки. Ставит план, выполняет доступные действия и проверяет результат.</p></div><div class="hero-orb"><span>✳</span></div></div>
+          <div class="notice"><span>ⓘ</span><p>Локальная очередь и бесплатная ИИ-модель работают в браузере без аккаунта и API-ключа. Облачный аккаунт не нужен. История чата и задачи сохраняются в этом браузере.</p><button data-go="projects">Настроить →</button></div>
+          <div class="section-heading"><div><h2>Рабочая панель</h2><p>Состояние проектов и текущей работы</p></div><span class="tag">ОБЗОР</span></div>
+          <div class="stats">
+            <article class="stat"><small>Режим работы</small><strong>LOCAL</strong><p>Данные остаются в этом браузере</p></article>
+            <article class="stat"><small>Задачи не завершены</small><strong id="open-count">02</strong><p id="total-count">Всего задач: 3</p></article>
+            <article class="stat"><small>Выполнение</small><strong id="progress">33%</strong><div class="progress"><i id="progress-bar"></i></div></article>
+            <article class="stat"><small>Подключения</small><strong>00/02</strong><p>GitHub и ИИ-модель</p></article>
+          </div>
+          <div class="panels">
+            <article class="panel"><div class="panel-heading"><div><h3>Очередь разработки</h3><p>Ближайшие задачи агента</p></div><button class="link-button" data-go="tasks">Все задачи →</button></div><div id="overview-tasks" class="task-list"></div><button class="add-task" data-go="chat">＋ Поставить новую задачу</button></article>
+            <article class="panel"><div class="panel-heading"><div><h3>Подключения</h3><p>Инструменты разработки</p></div></div><div class="integration"><span class="integration-icon">⌘</span><span><b>GitHub</b><small>Репозитории и изменения кода</small></span><label>Не подключён</label></div><div class="integration"><span class="integration-icon">✦</span><span><b>ИИ-модель</b><small>Анализ и генерация кода</small></span><label>Локальный запуск</label></div><button class="secondary-button" data-go="chat">Открыть чат →</button></article>
+          </div>
+        </section>
+        <section class="view" id="view-tasks"><div class="section-heading"><div><span class="eyebrow">УПРАВЛЕНИЕ РАЗРАБОТКОЙ</span><h1>Задачи</h1><p>Очередь работ и текущие статусы</p></div><button class="primary-button" data-go="chat">＋ Новая задача</button></div><article class="panel"><div id="all-tasks" class="task-list"></div></article></section>
+        <section class="view" id="view-chat"><div class="section-heading"><div><span class="eyebrow">✦ VLAD DEV AI</span><h1>Чем могу помочь?</h1><p>Задайте вопрос, поручите исследование или опишите задачу для выполнения</p></div></div><article class="chat-panel"><div class="chat-welcome"><div class="bot-icon">✳</div><h2>Что нужно сделать?</h2><p>Можно задавать обычные вопросы, просить анализ и исследования. Для работы с кодом подключается GitHub. Длительные действия агент будет разбивать на этапы, сохранять прогресс и запрашивать подтверждение только для важных операций.</p></div><div class="local-ai-panel" id="local-ai-panel">
+  <div class="local-ai-head"><div><b>Локальный ИИ · бесплатно</b><small id="local-ai-status">Модель ещё не загружена</small></div><span class="local-ai-indicator" id="local-ai-indicator">●</span></div>
+  <div class="local-ai-progress" id="local-ai-progress" hidden><i id="local-ai-progress-bar"></i></div>
+  <button class="primary-button" id="load-local-ai" type="button">Запустить локальный ИИ</button>
+  <p>Первая загрузка потребует интернет и свободную память. После загрузки модель работает в браузере на вашем устройстве. Поддерживается только браузер с WebGPU.</p>
+</div><div id="messages"></div><form id="task-form" class="composer"><div class="chat-context"><label for="active-project">Проект</label><select id="active-project"><option value="">Без проекта</option></select><label for="conversation-history">История</label><select id="conversation-history"><option value="">Новый чат</option></select><button id="new-conversation" class="secondary-button" type="button">＋ Новый чат</button></div><textarea id="task-input" rows="2" placeholder="Например: сравни сервисы, изучи тему или найди ошибку в проекте…" required></textarea><button type="submit" aria-label="Добавить задачу">↑</button><button type="button" id="stop-local-ai" class="secondary-button" hidden>Остановить ответ</button></form><div class="composer-actions"><small class="hint">Enter — добавить задачу · Shift + Enter — новая строка</small><div class="patch-actions"><button class="secondary-button" id="propose-patch" type="button" disabled title="Сначала отправьте задачу и подключите API">Подготовить diff · скоро</button><button class="primary-button" id="apply-patch" type="button" hidden disabled>Подтвердить и создать Pull Request</button></div></div><form id="document-form" class="document-upload"><div class="document-upload-heading"><b>Анализ документа</b><small>TXT · MD · CSV · TSV · JSON · до 18 КБ</small></div><div class="document-upload-controls"><input id="document-file" type="file" accept=".txt,.md,.csv,.tsv,.json,text/plain,text/markdown,text/csv,application/json" required><input id="document-question" type="text" maxlength="2000" placeholder="Что нужно найти или проверить? (необязательно)"><button class="secondary-button" id="analyze-document" type="submit">Анализировать файл</button></div><p id="document-status" class="document-status" aria-live="polite">Если локальная модель запущена, файл анализируется прямо в браузере без входа и отправки на сервер. Лимит 18 КБ.</p></form></article></section>
+        <section class="view" id="view-projects"><div class="section-heading"><div><span class="eyebrow">ВАШИ ПРОДУКТЫ</span><h1>Проекты и интеграции</h1><p>Сейчас доступен локальный чат и анализ документов. Подключение GitHub появится отдельным этапом.</p></div></div><article class="panel project-manager" hidden><div class="panel-heading"><div><h3>Мои проекты</h3><p>Проекты вашего аккаунта</p></div></div><div id="projects-list" class="project-list"><p class="security-note">Войдите, чтобы загрузить проекты.</p></div><form id="project-form" class="project-form"><input id="project-name" type="text" maxlength="120" placeholder="Название проекта" required><input id="project-repo" type="text" maxlength="200" placeholder="GitHub: владелец/репозиторий" required><button class="primary-button" type="submit">＋ Добавить проект</button></form><p class="security-note">Репозиторий также должен быть включён в GITHUB_ALLOWED_REPOS на сервере. Добавление здесь само по себе не выдаёт доступ.</p></article><div class="auth-panel panel" id="auth-panel" hidden><div class="panel-heading"><div><h3>Аккаунт Vlad Dev AI</h3><p id="auth-state">Вход пока не настроен</p></div><span class="tag" id="auth-badge">НЕ ПОДКЛЮЧЁН</span></div><div class="auth-actions" id="auth-actions"><button class="primary-button" id="google-login" type="button">Продолжить с Google</button><button class="secondary-button" id="logout" type="button" hidden>Выйти</button></div><p class="security-note">Для входа нужен отдельный Supabase-проект Vlad Dev AI. Ключи MarginPilot здесь не используются.</p></div><div class="panel" id="ai-result-panel" hidden><div class="panel-heading"><div><h3>Ответ ИИ-агента</h3><p>Предварительный план и результат анализа доступных файлов</p></div></div><pre id="ai-result" class="ai-result"></pre></div><div class="panels setup-panels" hidden><article class="panel"><h3>Подключить GitHub</h3><p>Чтение файлов, создание веток, коммиты и Pull Request. Основная ветка останется под контролем владельца.</p><label>Ожидает настройки</label></article><article class="panel"><h3>Подключить ИИ-модель</h3><p>Бесплатная открытая модель работает непосредственно в браузере через WebGPU. Платный API-ключ не нужен.</p><label>Локальная модель</label></article></div><div class="security-note">Защита по умолчанию: никаких автоматических изменений main и никаких API-ключей в клиентском коде.</div></section>
+        <footer>VLAD DEV AI <span>·</span> ВАША РАЗРАБОТКА ПОД КОНТРОЛЕМ</footer>
+      </section>
+    </main>
+  </div>
+  <script src="./app.js"></script>
+</body>
+</html>
