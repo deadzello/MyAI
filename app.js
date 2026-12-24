@@ -11,83 +11,123 @@ let activeProjectId = "";
 let activeConversationId = null;
 const $ = selector => document.querySelector(selector);
 
-/* Local, zero-API-cost inference. Model weights are downloaded once and cached by the browser. */
+/* Local inference: prefer WebGPU, fall back to CPU/WASM when no adapter exists. */
 let localAIEngine = null;
 let localAIReady = false;
 let localAIImport = null;
 let localAIGenerating = false;
 let localAIWasStopped = false;
-const LOCAL_MODEL_ID = "Qwen2-0.5B-Instruct-q4f16_1-MLC";
+let localAIBackend = "";
+const LOCAL_GPU_MODEL = "Qwen2-0.5B-Instruct-q4f16_1-MLC";
+const LOCAL_CPU_MODEL = "onnx-community/Qwen2.5-0.5B-Instruct";
 function setLocalAIStatus(message, state="idle"){
   const status=$("#local-ai-status"), indicator=$("#local-ai-indicator");
   if(status) status.textContent=message;
   if(indicator){indicator.dataset.state=state;indicator.textContent=state==="ready"?"●":state==="loading"?"◌":"●";}
 }
+function updateModelProgress(report){
+  const bar=$("#local-ai-progress-bar");
+  const pct=Math.max(0,Math.min(100,Math.round((report.progress||0)*100)));
+  if(bar&&Number.isFinite(pct))bar.style.width=pct+"%";
+  setLocalAIStatus(report.text||("Загрузка модели: "+pct+"%"),"loading");
+}
 async function checkLocalAICompatibility(){
-  if(!window.isSecureContext)return {ok:false,reason:"Для WebGPU нужен защищённый адрес HTTPS."};
-  if(!navigator.gpu)return {ok:false,reason:"WebGPU не поддерживается этим браузером или отключён."};
+  if(!window.isSecureContext)return {ok:false,reason:"Для ускоренного режима нужен защищённый адрес HTTPS."};
+  if(!navigator.gpu)return {ok:false,reason:"WebGPU недоступен. Можно попробовать запуск на процессоре."};
   let adapter;
-  try{adapter=await navigator.gpu.requestAdapter({powerPreference:"high-performance"});}
+  try{adapter=await navigator.gpu.requestAdapter();}
   catch(error){return {ok:false,reason:"Не удалось получить графический адаптер: "+error.message};}
   if(!adapter)return {ok:false,reason:"Браузер не нашёл совместимый графический адаптер."};
-  const required=adapter.limits?.maxStorageBufferBindingSize||0;
-  if(required && required<256*1024*1024)return {ok:false,reason:"Графический адаптер имеет слишком маленький лимит памяти для выбранной модели."};
-  return {ok:true,adapter,reason:"Устройство поддерживает WebGPU. Модель потребует около 1 ГБ видеопамяти."};
+  return {ok:true,adapter,reason:"Обнаружен графический адаптер. Запускаю ускоренный режим."};
+}
+async function loadCPUFallback(reason){
+  setLocalAIStatus(reason+" Переключаюсь на процессор (WASM). Это медленнее, зато не требует совместимой видеокарты.","loading");
+  $("#load-local-ai").textContent="Загружаю CPU-модель…";
+  localAIImport=localAIImport||await import("https://esm.sh/@huggingface/transformers@3.8.1");
+  if(typeof localAIImport.pipeline!=="function")throw new Error("Не удалось загрузить CPU-движок Transformers.js.");
+  const pipeline=localAIImport.pipeline;
+  localAIEngine=await pipeline("text-generation",LOCAL_CPU_MODEL,{
+    dtype:"q4",
+    progress_callback:updateModelProgress
+  });
+  localAIBackend="wasm";
+  localAIReady=true;
+  setLocalAIStatus("Готово · CPU/WASM · ответы могут быть медленнее","ready");
+  $("#load-local-ai").textContent="ИИ запущен · CPU";
+  $("#load-local-ai").disabled=true;
+  return localAIEngine;
 }
 async function loadLocalAI(){
   const button=$("#load-local-ai"), progress=$("#local-ai-progress"), bar=$("#local-ai-progress-bar");
   if(localAIEngine)return localAIEngine;
   button.disabled=true;button.textContent="Проверяю устройство…";
-  setLocalAIStatus("Проверяю WebGPU и графический адаптер…","loading");
+  setLocalAIStatus("Проверяю доступность графического ускорения…","loading");
+  progress.hidden=false;bar.style.width="0%";
   try{
     const compatibility=await checkLocalAICompatibility();
-    if(!compatibility.ok)throw new Error(compatibility.reason);
-    setLocalAIStatus(compatibility.reason,"loading");
-    progress.hidden=false;bar.style.width="0%";
-    button.textContent="Загружаю модель…";
-    localAIImport=localAIImport||await import("https://esm.sh/@mlc-ai/web-llm");
-    const {CreateMLCEngine}=localAIImport;
-    if(typeof CreateMLCEngine!=="function")throw new Error("Библиотека WebLLM загрузилась некорректно.");
-    localAIEngine=await CreateMLCEngine(LOCAL_MODEL_ID,{
-      initProgressCallback:(report)=>{
-        const pct=Math.max(0,Math.min(100,Math.round((report.progress||0)*100)));
-        bar.style.width=pct+"%";
-        setLocalAIStatus(report.text||("Загрузка модели: "+pct+"%"),"loading");
+    if(compatibility.ok){
+      try{
+        setLocalAIStatus(compatibility.reason,"loading");
+        button.textContent="Загружаю GPU-модель…";
+        localAIImport=localAIImport||await import("https://esm.sh/@mlc-ai/web-llm");
+        const {CreateMLCEngine}=localAIImport;
+        if(typeof CreateMLCEngine!=="function")throw new Error("Библиотека WebLLM загрузилась некорректно.");
+        localAIEngine=await CreateMLCEngine(LOCAL_GPU_MODEL,{initProgressCallback:updateModelProgress});
+        localAIBackend="webgpu";
+        localAIReady=true;
+        setLocalAIStatus("Локальный ИИ готов · GPU-ускорение","ready");
+        button.textContent="ИИ запущен · GPU";button.disabled=true;
+        return localAIEngine;
+      }catch(gpuError){
+        localAIEngine=null;localAIReady=false;
+        return await loadCPUFallback("GPU-режим не запустился: "+gpuError.message+".");
       }
-    });
-    localAIReady=true;
-    setLocalAIStatus("Локальный ИИ готов · модель работает на устройстве","ready");
-    button.textContent="ИИ запущен";button.disabled=true;
-    return localAIEngine;
+    }
+    return await loadCPUFallback(compatibility.reason);
   }catch(error){
-    localAIEngine=null;localAIReady=false;button.disabled=false;button.textContent="Повторить запуск";
-    setLocalAIStatus(error.message,"error");
+    localAIEngine=null;localAIReady=false;localAIBackend="";
+    button.disabled=false;button.textContent="Повторить запуск";
+    setLocalAIStatus("Не удалось запустить локальную модель: "+error.message,"error");
     return null;
   }
 }
 async function askLocalAI(prompt,onChunk=()=>{}){
   if(!localAIEngine||!localAIReady)throw new Error("Сначала запустите локальную модель.");
-  const recent=messages.slice(-9,-2).map(m=>({role:m.role==="Вы"?"user":"assistant",content:m.text}));
-  const stream=await localAIEngine.chat.completions.create({
-    messages:[
-      {role:"system",content:"Ты Vlad Dev AI, полезный универсальный русскоязычный помощник. Отвечай ясно, честно и по делу. Не утверждай, что выполнял действия вне браузера. Если задача требует доступа к файлам, интернету или внешним сервисам, объясни ограничение и предложи конкретный план."},
-      ...recent,
-      {role:"user",content:prompt}
-    ],
-    temperature:0.7,max_tokens:900,stream:true
-  });
-  let answer="";
-  for await(const chunk of stream){
-    const part=chunk.choices?.[0]?.delta?.content||"";
-    if(part){answer+=part;onChunk(answer);}
+  const recent=messages.slice(-9,-2).filter(m=>m.role==="Вы"||m.role==="Vlad Dev AI"||String(m.role).startsWith("Vlad Dev AI")).map(m=>({role:m.role==="Вы"?"user":"assistant",content:m.text}));
+  const system="Ты MyAI, русскоязычный универсальный помощник. Отвечай естественно, точно и по делу. Сначала пойми задачу, затем дай полезный результат. Не выдумывай факты, источники, файлы, команды или выполненные действия. Если не знаешь, прямо скажи. Для сложной задачи разбей работу на понятные шаги. Учитывай контекст диалога и не повторяй уже сказанное. Если пользователь просит сделать действие, честно отделяй то, что реально можешь выполнить в текущем браузере, от того, что только предлагаешь.";
+  const chat=[{role:"system",content:system},...recent,{role:"user",content:prompt}];
+  if(localAIBackend==="webgpu"){
+    const stream=await localAIEngine.chat.completions.create({messages:chat,temperature:0.65,max_tokens:900,stream:true});
+    let answer="";
+    for await(const chunk of stream){
+      const part=chunk.choices?.[0]?.delta?.content||"";
+      if(part){answer+=part;onChunk(answer);}
+    }
+    return answer.trim()||"Модель не вернула текстовый ответ.";
   }
-  return answer.trim()||"Модель не вернула текстовый ответ.";
+  const result=await localAIEngine(chat,{max_new_tokens:600,do_sample:true,temperature:0.65,repetition_penalty:1.08});
+  const generated=result?.[0]?.generated_text;
+  let answer="";
+  if(Array.isArray(generated)){
+    const last=generated[generated.length-1];
+    answer=typeof last==="string"?last:(last?.content||last?.text||"");
+  }else if(typeof generated==="string"){
+    answer=generated;
+    if(answer.startsWith(prompt))answer=answer.slice(prompt.length);
+  }
+  answer=String(answer).trim();
+  onChunk(answer);
+  return answer||"Модель не вернула текстовый ответ.";
 }
 function stopLocalAI(){
   if(!localAIGenerating)return;
-  try{localAIEngine?.interruptGenerate?.();}catch(error){console.warn("Не удалось прервать генерацию:",error);}
+  if(localAIBackend==="webgpu"){
+    try{localAIEngine?.interruptGenerate?.();}catch(error){console.warn("Не удалось прервать генерацию:",error);}
+  }else{
+    setLocalAIStatus("Остановка CPU-генерации будет завершена после текущего ответа.","loading");
+  }
   localAIWasStopped=true;
-  localAIGenerating=false;
+  if(localAIBackend==="webgpu")localAIGenerating=false;
   const stop=$("#stop-local-ai");if(stop)stop.hidden=true;
 }
 $("#load-local-ai")?.addEventListener("click",loadLocalAI);
