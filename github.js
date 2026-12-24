@@ -1,4 +1,4 @@
-/* GitHub integration: token exists only in this page's JS memory. */
+/* GitHub integration: the token is kept only in page memory. */
 (()=>{
   let token="",loadedFile=null;
   const $=id=>document.getElementById(id);
@@ -15,9 +15,17 @@
   const repo=()=>encodeURIComponent($("gh-repo").value.trim()).replace("%2F","/");
   const base=()=>encodeURIComponent($("gh-base").value.trim());
   const ready=()=>!!token;
-  const setReady=value=>{ $("gh-read").disabled=!value;$("gh-publish").disabled=!value; };
+  const setReady=value=>{$("gh-read").disabled=!value;$("gh-publish").disabled=!value;};
+  const encodeBase64=value=>{
+    const bytes=new TextEncoder().encode(value);
+    let binary="";
+    for(let i=0;i<bytes.length;i+=0x8000)
+      binary+=String.fromCharCode(...bytes.subarray(i,Math.min(i+0x8000,bytes.length)));
+    return btoa(binary);
+  };
   $("gh-connect")?.addEventListener("click",async()=>{
     const candidate=$("gh-token").value.trim();
+    $("gh-token").value="";
     if(!candidate){status("gh-status","Вставь Fine-grained token.","error");return;}
     token=candidate;
     try{
@@ -27,41 +35,50 @@
       setReady(true);
     }catch(e){token="";setReady(false);status("gh-status",e.message,"error");}
   });
-  $("gh-disconnect")?.addEventListener("click",()=>{token="";$("gh-token").value="";setReady(false);status("gh-status","Токен удалён из памяти страницы.");});
+  $("gh-disconnect")?.addEventListener("click",()=>{
+    token="";$("gh-token").value="";loadedFile=null;setReady(false);
+    status("gh-status","Токен удалён из памяти страницы.");
+  });
   $("gh-read")?.addEventListener("click",async()=>{
     try{
       const path=$("gh-path").value.trim();
-      if(!path)throw new Error("Укажи путь к файлу.");
+      if(!path||path.startsWith("/")||path.split("/").some(part=>!part||part==="."||part===".."))
+        throw new Error("Укажи корректный относительный путь к файлу.");
       const data=await api("/repos/"+repo()+"/contents/"+path.split("/").map(encodeURIComponent).join("/")+"?ref="+base());
-      if(Array.isArray(data)||data.type!=="file")throw new Error("Указанный путь не является обычным файлом.");
-      const bytes=Uint8Array.from(atob(data.content.replace(/\s/g,"")),c=>c.charCodeAt(0));
+      if(Array.isArray(data)||data.type!=="file"||!data.content)throw new Error("Указанный путь не является доступным текстовым файлом.");
+      const bytes=Uint8Array.from(atob(data.content.replace(/\\s/g,"")),c=>c.charCodeAt(0));
       loadedFile={path,sha:data.sha};
-      $("gh-content").value=new TextDecoder().decode(bytes);
+      $("gh-content").value=new TextDecoder("utf-8",{fatal:true}).decode(bytes);
       status("gh-status","Файл загружен: "+path+" · "+data.size+" байт.","success");
-    }catch(e){status("gh-status",e.message,"error");}
+    }catch(e){loadedFile=null;status("gh-status",e.message,"error");}
   });
   $("gh-publish")?.addEventListener("click",async()=>{
     const button=$("gh-publish");button.disabled=true;
+    let branch="";
     try{
       if(!loadedFile)throw new Error("Сначала загрузи существующий файл из GitHub.");
       if(!confirm("Создать отдельную ветку и Pull Request с текущим содержимым файла?"))return;
-      const repoName=$("gh-repo").value.trim();
       const baseName=$("gh-base").value.trim();
+      if(!baseName)throw new Error("Укажи базовую ветку.");
       const baseRef=await api("/repos/"+repo()+"/git/ref/heads/"+encodeURIComponent(baseName));
-      const branch="myai/update-"+Date.now();
+      branch="myai/update-"+Date.now();
       await api("/repos/"+repo()+"/git/refs",{method:"POST",body:JSON.stringify({ref:"refs/heads/"+branch,sha:baseRef.object.sha})});
-      const encoded=btoa(String.fromCharCode(...new TextEncoder().encode($("gh-content").value)));
       await api("/repos/"+repo()+"/contents/"+loadedFile.path.split("/").map(encodeURIComponent).join("/"),{method:"PUT",body:JSON.stringify({
-        message:"Update "+loadedFile.path,content:encoded,branch,sha:loadedFile.sha
+        message:"Update "+loadedFile.path,content:encodeBase64($("gh-content").value),branch,sha:loadedFile.sha
       })});
       const pr=await api("/repos/"+repo()+"/pulls",{method:"POST",body:JSON.stringify({
         title:$("gh-pr-title").value.trim()||("Update "+loadedFile.path),
         body:"Изменение подготовлено через MyAI. Проверьте diff и результаты CI перед слиянием.",
         head:branch,base:baseName
       })});
+      branch="";
       status("gh-pr-status","Pull Request создан: #"+pr.number+" · "+pr.html_url,"success");
-    }catch(e){status("gh-pr-status",e.message,"error");}
-    finally{button.disabled=!ready();}
+    }catch(e){
+      if(branch){try{await api("/repos/"+repo()+"/git/refs/heads/"+encodeURIComponent(branch),{method:"DELETE"});}catch(cleanupError){}}
+      status("gh-pr-status",e.message,"error");
+    }finally{button.disabled=!ready();}
   });
-  window.addEventListener("pagehide",()=>{token="";});
+  window.addEventListener("pagehide",()=>{
+    token="";const input=$("gh-token");if(input)input.value="";
+  });
 })();
