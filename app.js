@@ -135,16 +135,44 @@ async function askCloudAI(prompt){
     content:String(m.text||"").slice(0,12000)
   }));
   const groqRequest=async()=>{
-    const response=await fetch("https://api.groq.com/openai/v1/chat/completions",{
-      method:"POST",
-      headers:{"Authorization":"Bearer "+groqAIKey,"Content-Type":"application/json"},
-      body:JSON.stringify({model:GROQ_MODEL_ID,messages:[{role:"system",content:systemFor("groq")},...history,{role:"user",content:prompt}],tools:[{type:"browser_search"},{type:"code_interpreter"}],temperature:0.6,max_tokens:2500})
-    });
-    const result=await response.json().catch(()=>({}));
-    if(!response.ok)throw new Error("Groq HTTP "+response.status+": "+(result?.error?.message||result?.message||"ошибка запроса"));
-    const answer=result?.choices?.[0]?.message?.content;
-    if(typeof answer!=="string"||!answer.trim())throw new Error("Groq не вернул текстовый ответ.");
-    return answer.trim();
+    const githubTools=[
+      {type:"function",function:{name:"github_list_files",description:"Показать файлы и папки в выбранном GitHub-репозитории. Используй для изучения структуры проекта.",parameters:{type:"object",properties:{path:{type:"string",description:"Путь к папке, пустая строка для корня"}},required:["path"],additionalProperties:false}}},
+      {type:"function",function:{name:"github_read_file",description:"Прочитать текстовый файл из выбранного GitHub-репозитория.",parameters:{type:"object",properties:{path:{type:"string",description:"Относительный путь к файлу"}},required:["path"],additionalProperties:false}}},
+      {type:"function",function:{name:"github_search_code",description:"Найти код по текстовому запросу в выбранном GitHub-репозитории.",parameters:{type:"object",properties:{query:{type:"string",description:"Короткий поисковый запрос по коду"}},required:["query"],additionalProperties:false}}}
+    ];
+    const executeGitHubTool=async(name,args)=>{
+      if(!window.MyAIGitHub?.isConnected())return "GitHub не подключён. Подключи репозиторий и Fine-grained token в разделе GitHub.";
+      if(name==="github_list_files")return JSON.stringify(await window.MyAIGitHub.listFiles(args.path||""));
+      if(name==="github_read_file")return await window.MyAIGitHub.readFile(args.path);
+      if(name==="github_search_code")return JSON.stringify(await window.MyAIGitHub.searchCode(args.query));
+      return "Инструмент не разрешён.";
+    };
+    const requestMessages=[{role:"system",content:systemFor("groq")+" Если задача связана с GitHub, используй доступные инструменты, чтобы проверить реальные файлы, а не угадывай их содержимое. Сначала изучи структуру, затем читай только нужные файлы. GitHub-инструменты доступны только для репозитория, подключённого пользователем в панели GitHub. Ты можешь только читать и искать. Не заявляй, что изменил файлы, создал коммит или PR. Максимум 4 вызова инструментов за запрос."},...history,{role:"user",content:prompt}];
+    const tools=[{type:"browser_search"},{type:"code_interpreter"},...githubTools];
+    for(let iteration=0;iteration<5;iteration++){
+      const response=await fetch("https://api.groq.com/openai/v1/chat/completions",{
+        method:"POST",headers:{"Authorization":"Bearer "+groqAIKey,"Content-Type":"application/json"},
+        body:JSON.stringify({model:GROQ_MODEL_ID,messages:requestMessages,tools,tool_choice:"auto",temperature:0.6,max_tokens:2500})
+      });
+      const result=await response.json().catch(()=>({}));
+      if(!response.ok)throw new Error("Groq HTTP "+response.status+": "+(result?.error?.message||result?.message||"ошибка запроса"));
+      const message=result?.choices?.[0]?.message;
+      if(!message)throw new Error("Groq вернул пустой ответ.");
+      if(!Array.isArray(message.tool_calls)||!message.tool_calls.length){
+        if(typeof message.content!=="string"||!message.content.trim())throw new Error("Groq не вернул текстовый ответ.");
+        return message.content.trim();
+      }
+      requestMessages.push(message);
+      for(const call of message.tool_calls.slice(0,4)){
+        const name=call.function?.name||"";
+        let args={};
+        try{args=JSON.parse(call.function?.arguments||"{}");}catch(error){args={};}
+        let output;
+        try{output=await executeGitHubTool(name,args);}catch(error){output="Ошибка GitHub-инструмента: "+error.message;}
+        requestMessages.push({role:"tool",tool_call_id:call.id,content:String(output).slice(0,18000)});
+      }
+    }
+    throw new Error("Агент достиг лимита шагов работы с инструментами. Уточни запрос.");
   };
   const geminiRequest=async()=>{
     const contents=[...history.map(m=>({role:m.role==="assistant"?"model":"user",parts:[{text:m.content}]})),{role:"user",parts:[{text:prompt}]}];
