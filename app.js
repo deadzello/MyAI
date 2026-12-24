@@ -129,7 +129,7 @@ function renderTasks(){
 function go(view){
   document.querySelectorAll(".view").forEach(el=>el.classList.toggle("active",el.id==="view-"+view));
   document.querySelectorAll(".nav-item").forEach(el=>el.classList.toggle("active",el.dataset.view===view));
-  const names={overview:"Обзор",tasks:"Задачи",chat:"Чат с агентом",projects:"Проекты"};
+  const names={overview:"Обзор",tasks:"Задачи",chat:"Чат с агентом",projects:"Проекты",github:"GitHub"};
   $("#crumb").textContent=names[view]||"Обзор";
 }
 function configReady(){
