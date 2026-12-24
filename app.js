@@ -138,7 +138,7 @@ async function askCloudAI(prompt){
     const response=await fetch("https://api.groq.com/openai/v1/chat/completions",{
       method:"POST",
       headers:{"Authorization":"Bearer "+groqAIKey,"Content-Type":"application/json"},
-      body:JSON.stringify({model:GROQ_MODEL_ID,messages:[{role:"system",content:systemFor("groq")},...history,{role:"user",content:prompt}],temperature:0.6,max_tokens:2500})
+      body:JSON.stringify({model:GROQ_MODEL_ID,messages:[{role:"system",content:systemFor("groq")},...history,{role:"user",content:prompt}],tools:[{type:"browser_search"},{type:"code_interpreter"}],temperature:0.6,max_tokens:2500})
     });
     const result=await response.json().catch(()=>({}));
     if(!response.ok)throw new Error("Groq HTTP "+response.status+": "+(result?.error?.message||result?.message||"ошибка запроса"));
