@@ -46,7 +46,7 @@
         throw new Error("Укажи корректный относительный путь к файлу.");
       const data=await api("/repos/"+repo()+"/contents/"+path.split("/").map(encodeURIComponent).join("/")+"?ref="+base());
       if(Array.isArray(data)||data.type!=="file"||!data.content)throw new Error("Указанный путь не является доступным текстовым файлом.");
-      const bytes=Uint8Array.from(atob(data.content.replace(/\\s/g,"")),c=>c.charCodeAt(0));
+      const bytes=Uint8Array.from(atob(data.content.replace(/\s/g,"")),c=>c.charCodeAt(0));
       loadedFile={path,sha:data.sha};
       $("gh-content").value=new TextDecoder("utf-8",{fatal:true}).decode(bytes);
       status("gh-status","Файл загружен: "+path+" · "+data.size+" байт.","success");
