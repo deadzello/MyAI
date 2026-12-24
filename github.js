@@ -101,8 +101,29 @@
       const data=await api("/repos/"+repo()+"/contents/"+clean.split("/").map(encodeURIComponent).join("/")+"?ref="+base());
       if(Array.isArray(data)||data.type!=="file"||!data.content)throw new Error("Это не текстовый файл.");
       if(data.size>24000)throw new Error("Файл слишком большой для чтения агентом (лимит 24 КБ).");
-      const bytes=Uint8Array.from(atob(data.content.replace(/\\s/g,"")),c=>c.charCodeAt(0));
+      const bytes=Uint8Array.from(atob(data.content.replace(/\s/g,"")),c=>c.charCodeAt(0));
       return new TextDecoder("utf-8",{fatal:true}).decode(bytes).slice(0,24000);
+    },
+    async stageFileUpdate(path,content,title){
+      if(!ready())throw new Error("GitHub не подключён.");
+      const clean=validPath(path);
+      if(!clean)throw new Error("Укажи путь к файлу.");
+      const proposed=String(content??"");
+      if(!proposed.trim())throw new Error("Агент предложил пустой файл. Черновик не подготовлен.");
+      if(proposed.length>100000)throw new Error("Предложенный файл превышает лимит 100 КБ.");
+      const data=await api("/repos/"+repo()+"/contents/"+clean.split("/").map(encodeURIComponent).join("/")+"?ref="+base());
+      if(Array.isArray(data)||data.type!=="file")throw new Error("Можно подготовить обновление только существующего файла.");
+      loadedFile={path:clean,sha:data.sha};
+      $("gh-path").value=clean;
+      $("gh-content").value=proposed;
+      $("gh-pr-title").value=String(title||("MyAI: update "+clean)).slice(0,200);
+      $("gh-proposal-preview").textContent=proposed;
+      $("gh-proposal-details").hidden=false;
+      $("gh-publish").disabled=false;
+      document.querySelector('[data-view="github"]')?.click();
+      status("gh-status","Агент подготовил черновик: "+clean+". Проверь содержимое и создай PR отдельной кнопкой. Репозиторий пока не изменён.","success");
+      status("gh-pr-status","Черновик готов. Для отправки открой раздел GitHub и нажми «Создать ветку и Pull Request».","success");
+      return {path:clean,characters:proposed.length,base_branch:$("gh-base").value.trim(),requires_user_confirmation:true,repository_changed:false};
     },
     async searchCode(query){
       if(!ready())throw new Error("GitHub не подключён.");
