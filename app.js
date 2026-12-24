@@ -129,35 +129,54 @@ async function askLocalAI(prompt,onChunk=()=>{}){
 }
 async function askCloudAI(prompt){
   if(!groqAIKey&&!geminiAIKey)throw new Error("Подключите хотя бы один бесплатный облачный провайдер.");
-  const systemFor=provider=>{const identity=provider==="groq"?"OpenAI GPT-OSS 120B (openai/gpt-oss-120b), провайдер Groq":"Google Gemini 3.8 Flash (gemini-3.8-flash), провайдер Google AI Studio";return "Ты MyAI, русскоязычный универсальный ИИ-помощник. ТЕКУЩАЯ МОДЕЛЬ: "+identity+". Называй только эту модель, если тебя спрашивают, на какой модели ты работаешь. Никогда не утверждай, что ты GPT-4, ChatGPT или другая модель. Не путай разработчика модели и провайдера API. Отвечай естественно, точно и по делу. Для сложных задач рассуждай последовательно, проверяй допущения и разделяй факты и предположения. Не выдумывай источники, результаты поиска, доступ к файлам или выполненные действия. Если информации недостаточно, прямо скажи об этом. Учитывай историю диалога.";};
-  const history=messages.slice(-13,-2).filter(m=>m.role==="Вы"||m.role==="Vlad Dev AI"||String(m.role).startsWith("Vlad Dev AI")).map(m=>({
+  const systemFor=provider=>{
+    const identity=provider==="groq"?"OpenAI GPT-OSS 120B (openai/gpt-oss-120b), провайдер Groq":"Google Gemini 3.8 Flash (gemini-3.8-flash), провайдер Google AI Studio";
+    return "Ты MyAI, русскоязычный универсальный ИИ-помощник. ТЕКУЩАЯ МОДЕЛЬ: "+identity+". Называй только эту модель, если спрашивают о модели. Не утверждай, что ты ChatGPT или GPT-4. Отвечай точно и по делу, не выдумывай факты, источники и действия. Учитывай историю.";
+  };
+  // Keep the rolling context deliberately small: free Groq TPM is a hard budget.
+  const history=messages.slice(-8,-2).filter(m=>m.role==="Вы"||m.role==="Vlad Dev AI"||String(m.role).startsWith("Vlad Dev AI")).slice(-4).map(m=>({
     role:m.role==="Вы"?"user":"assistant",
-    content:String(m.text||"").slice(0,12000)
+    content:String(m.text||"").slice(0,1800)
   }));
+  const compactPrompt=String(prompt||"").slice(0,7000);
   const groqRequest=async()=>{
     const githubTools=[
-      {type:"function",function:{name:"github_list_files",description:"Показать файлы и папки в выбранном GitHub-репозитории. Используй для изучения структуры проекта.",parameters:{type:"object",properties:{path:{type:"string",description:"Путь к папке, пустая строка для корня"}},required:["path"],additionalProperties:false}}},
-      {type:"function",function:{name:"github_read_file",description:"Прочитать текстовый файл из выбранного GitHub-репозитория.",parameters:{type:"object",properties:{path:{type:"string",description:"Относительный путь к файлу"}},required:["path"],additionalProperties:false}}},
-      {type:"function",function:{name:"github_search_code",description:"Найти код по текстовому запросу в выбранном GitHub-репозитории.",parameters:{type:"object",properties:{query:{type:"string",description:"Короткий поисковый запрос по коду"}},required:["query"],additionalProperties:false}}},
-      {type:"function",function:{name:"github_prepare_file_update",description:"Подготовить черновик обновления существующего файла в подключённом GitHub-репозитории. Используй только когда пользователь явно просит реализовать изменение или исправить код. Передай полный новый текст файла. Это только локальный предпросмотр в интерфейсе: ничего не записывает в GitHub и не создаёт PR.",parameters:{type:"object",properties:{path:{type:"string",description:"Относительный путь существующего файла"},content:{type:"string",description:"Полное новое содержимое файла"},title:{type:"string",description:"Краткий заголовок будущего Pull Request"}},required:["path","content","title"],additionalProperties:false}}}
+      {type:"function",function:{name:"github_list_files",description:"Показать файлы и папки в выбранном GitHub-репозитории.",parameters:{type:"object",properties:{path:{type:"string"}},required:["path"],additionalProperties:false}}},
+      {type:"function",function:{name:"github_read_file",description:"Прочитать файл из подключённого GitHub-репозитория.",parameters:{type:"object",properties:{path:{type:"string"}},required:["path"],additionalProperties:false}}},
+      {type:"function",function:{name:"github_search_code",description:"Найти код в выбранном GitHub-репозитории.",parameters:{type:"object",properties:{query:{type:"string"}},required:["query"],additionalProperties:false}}},
+      {type:"function",function:{name:"github_prepare_file_update",description:"Подготовить черновик полного содержимого существующего файла для предпросмотра. Ничего не публикует. Используй только по явной просьбе изменить код.",parameters:{type:"object",properties:{path:{type:"string"},content:{type:"string"},title:{type:"string"}},required:["path","content","title"],additionalProperties:false}}}
     ];
     const executeGitHubTool=async(name,args)=>{
-      if(!window.MyAIGitHub?.isConnected())return "GitHub не подключён. Подключи репозиторий и Fine-grained token в разделе GitHub.";
+      if(!window.MyAIGitHub?.isConnected())return "GitHub не подключён. Подключи его в разделе GitHub.";
       if(name==="github_list_files")return JSON.stringify(await window.MyAIGitHub.listFiles(args.path||""));
-      if(name==="github_read_file")return await window.MyAIGitHub.readFile(args.path);
+      if(name==="github_read_file")return (await window.MyAIGitHub.readFile(args.path)).slice(0,9000);
       if(name==="github_search_code")return JSON.stringify(await window.MyAIGitHub.searchCode(args.query));
       if(name==="github_prepare_file_update")return JSON.stringify(await window.MyAIGitHub.stageFileUpdate(args.path,args.content,args.title));
       return "Инструмент не разрешён.";
     };
-    const requestMessages=[{role:"system",content:systemFor("groq")+" Если задача связана с GitHub, используй доступные инструменты, чтобы проверить реальные файлы, а не угадывай их содержимое. Сначала изучи структуру, затем читай только нужные файлы. GitHub-инструменты доступны только для репозитория, подключённого пользователем в панели GitHub. Ты можешь только читать и искать. Не заявляй, что изменил файлы, создал коммит или PR. Если пользователь явно просит изменить или исправить код, после изучения нужных файлов можешь вызвать github_prepare_file_update и передать полный текст изменённого файла. Это только черновик в интерфейсе: обязательно сообщи пользователю, что нужно проверить его в разделе GitHub и вручную нажать кнопку создания PR. Никогда не утверждай, что файл уже записан в репозиторий или PR создан. Не подготавливай изменения, если пользователь просит только объяснить или проанализировать код. Максимум 4 вызова инструментов за запрос."},...history,{role:"user",content:prompt}];
+    const system=systemFor("groq")+" Для GitHub сначала изучай реальные файлы. Используй не более 3 вызовов инструментов за запрос и читай только нужные файлы. Ты не можешь самостоятельно публиковать изменения. Если пользователь явно просит изменить код, можешь подготовить черновик через github_prepare_file_update; сообщи, что публикация требует отдельного подтверждения в интерфейсе.";
+    const requestMessages=[{role:"system",content:system},...history,{role:"user",content:compactPrompt}];
     const tools=[{type:"browser_search"},{type:"code_interpreter"},...githubTools];
-    for(let iteration=0;iteration<5;iteration++){
-      const response=await fetch("https://api.groq.com/openai/v1/chat/completions",{
-        method:"POST",headers:{"Authorization":"Bearer "+groqAIKey,"Content-Type":"application/json"},
-        body:JSON.stringify({model:GROQ_MODEL_ID,messages:requestMessages,tools,tool_choice:"auto",temperature:0.6,max_tokens:2500})
-      });
-      const result=await response.json().catch(()=>({}));
-      if(!response.ok)throw new Error("Groq HTTP "+response.status+": "+(result?.error?.message||result?.message||"ошибка запроса"));
+    let toolCalls=0;
+    for(let iteration=0;iteration<4;iteration++){
+      let response,result;
+      for(let attempt=0;attempt<2;attempt++){
+        response=await fetch("https://api.groq.com/openai/v1/chat/completions",{
+          method:"POST",headers:{"Authorization":"Bearer "+groqAIKey,"Content-Type":"application/json"},
+          body:JSON.stringify({model:GROQ_MODEL_ID,messages:requestMessages,tools,tool_choice:"auto",temperature:0.5,max_tokens:1200})
+        });
+        result=await response.json().catch(()=>({}));
+        if(response.ok)break;
+        const message=result?.error?.message||result?.message||"ошибка запроса";
+        if(response.status===429&&attempt===0){
+          const match=message.match(/try again in ([0-9.]+)s/i);
+          const delay=Math.min(5000,Math.max(1000,Math.ceil(Number(match?.[1]||2)*1000)+250));
+          await new Promise(resolve=>setTimeout(resolve,delay));
+          continue;
+        }
+        throw new Error("Groq HTTP "+response.status+": "+message);
+      }
+      if(!response?.ok)throw new Error("Groq: превышен лимит запросов. Подожди немного и повтори запрос.");
       const message=result?.choices?.[0]?.message;
       if(!message)throw new Error("Groq вернул пустой ответ.");
       if(!Array.isArray(message.tool_calls)||!message.tool_calls.length){
@@ -165,22 +184,23 @@ async function askCloudAI(prompt){
         return message.content.trim();
       }
       requestMessages.push(message);
-      for(const call of message.tool_calls.slice(0,4)){
+      for(const call of message.tool_calls.slice(0,3)){
+        if(++toolCalls>3)break;
         const name=call.function?.name||"";
-        let args={};
-        try{args=JSON.parse(call.function?.arguments||"{}");}catch(error){args={};}
+        let args={};try{args=JSON.parse(call.function?.arguments||"{}");}catch(error){args={};}
         let output;
         try{output=await executeGitHubTool(name,args);}catch(error){output="Ошибка GitHub-инструмента: "+error.message;}
-        requestMessages.push({role:"tool",tool_call_id:call.id,content:String(output).slice(0,18000)});
+        requestMessages.push({role:"tool",tool_call_id:call.id,content:String(output).slice(0,6500)});
       }
+      if(toolCalls>=3)requestMessages.push({role:"system",content:"Лимит GitHub-инструментов исчерпан. Ответь на основе уже полученных данных; не делай новых вызовов."});
     }
-    throw new Error("Агент достиг лимита шагов работы с инструментами. Уточни запрос.");
+    throw new Error("Агент достиг лимита шагов. Уточни запрос или разбей задачу на части.");
   };
   const geminiRequest=async()=>{
-    const contents=[...history.map(m=>({role:m.role==="assistant"?"model":"user",parts:[{text:m.content}]})),{role:"user",parts:[{text:prompt}]}];
+    const contents=[...history.map(m=>({role:m.role==="assistant"?"model":"user",parts:[{text:m.content}]})),{role:"user",parts:[{text:compactPrompt}]}];
     const response=await fetch("https://generativelanguage.googleapis.com/v1beta/models/"+GEMINI_MODEL_ID+":generateContent?key="+encodeURIComponent(geminiAIKey),{
       method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({systemInstruction:{parts:[{text:systemFor("gemini")}]},contents,generationConfig:{temperature:0.6,maxOutputTokens:2500}})
+      body:JSON.stringify({systemInstruction:{parts:[{text:systemFor("gemini")}]},contents,generationConfig:{temperature:0.5,maxOutputTokens:1200}})
     });
     const result=await response.json().catch(()=>({}));
     if(!response.ok)throw new Error("Gemini HTTP "+response.status+": "+(result?.error?.message||"ошибка запроса"));
@@ -190,18 +210,12 @@ async function askCloudAI(prompt){
   };
   const failures=[];
   if(groqAIKey){
-    try{
-      const answer=await groqRequest();
-      setCloudAIStatus("Ответ получен через Groq · GPT-OSS 120B","ready");
-      return {text:answer,provider:"Groq · GPT-OSS 120B"};
-    }catch(error){failures.push(error.message);}
+    try{const answer=await groqRequest();setCloudAIStatus("Ответ получен через Groq · GPT-OSS 120B","ready");return {text:answer,provider:"Groq · GPT-OSS 120B"};}
+    catch(error){failures.push(error.message);}
   }
   if(geminiAIKey){
-    try{
-      const answer=await geminiRequest();
-      setCloudAIStatus(groqAIKey?"Groq недоступен · сработал резерв Gemini 3.8 Flash":"Ответ получен через Gemini 3.8 Flash","ready");
-      return {text:answer,provider:"Google Gemini 3.8 Flash"};
-    }catch(error){failures.push(error.message);}
+    try{const answer=await geminiRequest();setCloudAIStatus(groqAIKey?"Groq недоступен · сработал резерв Gemini 3.8 Flash":"Ответ получен через Gemini 3.8 Flash","ready");return {text:answer,provider:"Google Gemini 3.8 Flash"};}
+    catch(error){failures.push(error.message);}
   }
   throw new Error("Не удалось получить ответ ни от одного провайдера. "+failures.join(" | "));
 }
