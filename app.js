@@ -1,0 +1,529 @@
+const initialTasks = [];
+const CONFIG = window.VDA_CONFIG || {};
+let tasks = loadTasks();
+let messages = loadMessages();
+let supabase = null;
+let currentSession = null;
+let lastSubmittedTask = "";
+let lastApprovalToken = "";
+let projects = [];
+let activeProjectId = "";
+let activeConversationId = null;
+const $ = selector => document.querySelector(selector);
+
+/* Local, zero-API-cost inference. Model weights are downloaded once and cached by the browser. */
+let localAIEngine = null;
+let localAIReady = false;
+let localAIImport = null;
+let localAIGenerating = false;
+let localAIWasStopped = false;
+const LOCAL_MODEL_ID = "Qwen2-0.5B-Instruct-q4f16_1-MLC";
+function setLocalAIStatus(message, state="idle"){
+  const status=$("#local-ai-status"), indicator=$("#local-ai-indicator");
+  if(status) status.textContent=message;
+  if(indicator){indicator.dataset.state=state;indicator.textContent=state==="ready"?"●":state==="loading"?"◌":"●";}
+}
+async function checkLocalAICompatibility(){
+  if(!window.isSecureContext)return {ok:false,reason:"Для WebGPU нужен защищённый адрес HTTPS."};
+  if(!navigator.gpu)return {ok:false,reason:"WebGPU не поддерживается этим браузером или отключён."};
+  let adapter;
+  try{adapter=await navigator.gpu.requestAdapter({powerPreference:"high-performance"});}
+  catch(error){return {ok:false,reason:"Не удалось получить графический адаптер: "+error.message};}
+  if(!adapter)return {ok:false,reason:"Браузер не нашёл совместимый графический адаптер."};
+  const required=adapter.limits?.maxStorageBufferBindingSize||0;
+  if(required && required<256*1024*1024)return {ok:false,reason:"Графический адаптер имеет слишком маленький лимит памяти для выбранной модели."};
+  return {ok:true,adapter,reason:"Устройство поддерживает WebGPU. Модель потребует около 1 ГБ видеопамяти."};
+}
+async function loadLocalAI(){
+  const button=$("#load-local-ai"), progress=$("#local-ai-progress"), bar=$("#local-ai-progress-bar");
+  if(localAIEngine)return localAIEngine;
+  button.disabled=true;button.textContent="Проверяю устройство…";
+  setLocalAIStatus("Проверяю WebGPU и графический адаптер…","loading");
+  try{
+    const compatibility=await checkLocalAICompatibility();
+    if(!compatibility.ok)throw new Error(compatibility.reason);
+    setLocalAIStatus(compatibility.reason,"loading");
+    progress.hidden=false;bar.style.width="0%";
+    button.textContent="Загружаю модель…";
+    localAIImport=localAIImport||await import("https://esm.sh/@mlc-ai/web-llm");
+    const {CreateMLCEngine}=localAIImport;
+    if(typeof CreateMLCEngine!=="function")throw new Error("Библиотека WebLLM загрузилась некорректно.");
+    localAIEngine=await CreateMLCEngine(LOCAL_MODEL_ID,{
+      initProgressCallback:(report)=>{
+        const pct=Math.max(0,Math.min(100,Math.round((report.progress||0)*100)));
+        bar.style.width=pct+"%";
+        setLocalAIStatus(report.text||("Загрузка модели: "+pct+"%"),"loading");
+      }
+    });
+    localAIReady=true;
+    setLocalAIStatus("Локальный ИИ готов · модель работает на устройстве","ready");
+    button.textContent="ИИ запущен";button.disabled=true;
+    return localAIEngine;
+  }catch(error){
+    localAIEngine=null;localAIReady=false;button.disabled=false;button.textContent="Повторить запуск";
+    setLocalAIStatus(error.message,"error");
+    return null;
+  }
+}
+async function askLocalAI(prompt,onChunk=()=>{}){
+  if(!localAIEngine||!localAIReady)throw new Error("Сначала запустите локальную модель.");
+  const recent=messages.slice(-9,-2).map(m=>({role:m.role==="Вы"?"user":"assistant",content:m.text}));
+  const stream=await localAIEngine.chat.completions.create({
+    messages:[
+      {role:"system",content:"Ты Vlad Dev AI, полезный универсальный русскоязычный помощник. Отвечай ясно, честно и по делу. Не утверждай, что выполнял действия вне браузера. Если задача требует доступа к файлам, интернету или внешним сервисам, объясни ограничение и предложи конкретный план."},
+      ...recent,
+      {role:"user",content:prompt}
+    ],
+    temperature:0.7,max_tokens:900,stream:true
+  });
+  let answer="";
+  for await(const chunk of stream){
+    const part=chunk.choices?.[0]?.delta?.content||"";
+    if(part){answer+=part;onChunk(answer);}
+  }
+  return answer.trim()||"Модель не вернула текстовый ответ.";
+}
+function stopLocalAI(){
+  if(!localAIGenerating)return;
+  try{localAIEngine?.interruptGenerate?.();}catch(error){console.warn("Не удалось прервать генерацию:",error);}
+  localAIWasStopped=true;
+  localAIGenerating=false;
+  const stop=$("#stop-local-ai");if(stop)stop.hidden=true;
+}
+$("#load-local-ai")?.addEventListener("click",loadLocalAI);
+$("#stop-local-ai")?.addEventListener("click",stopLocalAI);
+
+function activeProject(){ return projects.find(project => project.id === activeProjectId) || null; }
+function selectedRepo(){ return activeProject()?.repository || ""; }
+async function ensureConversation(title){
+  if(!supabase||!currentSession)return null;
+  if(activeConversationId)return activeConversationId;
+  const {data,error}=await supabase.from("conversations").insert({owner_id:currentSession.user.id,project_id:activeProjectId||null,title:(title||"Новый чат").slice(0,120)}).select("id").single();
+  if(error)throw error;activeConversationId=data.id;await loadProjectHistory(data.id);return activeConversationId;
+}
+async function saveChatMessage(role,content,taskId){
+  if(!supabase||!currentSession||!activeConversationId)return;
+  const {error}=await supabase.from("chat_messages").insert({owner_id:currentSession.user.id,conversation_id:activeConversationId,task_id:taskId||null,role,content:String(content).slice(0,30000)});
+  if(error)console.warn("Chat history sync failed:",error.message);
+}
+function renderProjects(){
+  const list=$("#projects-list"), select=$("#active-project");
+  if(list) list.innerHTML=projects.length?projects.map(p=>`<div class="project-row"><span class="project-logo">${safe((p.name||"P").slice(0,1).toUpperCase())}</span><div><b>${safe(p.name)}</b><small>${safe(p.repository||"Репозиторий не указан")}</small></div><button type="button" class="secondary-button" data-select-project="${safe(p.id)}">${p.id===activeProjectId?"Выбран":"Выбрать"}</button></div>`).join(""):'<p class="security-note">Нет проектов. Добавьте первый или войдите в аккаунт.</p>';
+  if(select){select.innerHTML='<option value="">Без проекта</option>'+projects.map(p=>`<option value="${safe(p.id)}">${safe(p.name)} · ${safe(p.repository||"без GitHub")}</option>`).join("");select.value=activeProjectId;}
+}
+const safe = value => String(value).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+function loadTasks(){ try { const saved = JSON.parse(localStorage.getItem("vda.tasks")); return Array.isArray(saved) ? saved : initialTasks; } catch { return initialTasks; } }
+function loadMessages(){try{const saved=JSON.parse(localStorage.getItem("vda.messages"));return Array.isArray(saved)?saved.slice(-100):[];}catch{return [];}}
+function save(){ localStorage.setItem("vda.tasks", JSON.stringify(tasks)); }
+function renderTasks(){
+  const labels={queued:"В очереди",in_progress:"В работе",done:"Готово",cancelled:"Отменена",failed:"Ошибка","В очереди":"В очереди","В работе":"В работе","Готово":"Готово"};
+  const row = t => `<div class="task-row"><button class="task-toggle ${t.status==="done"||t.status==="Готово"?"done":""}" data-cycle="${safe(t.id)}" aria-label="Изменить статус">${t.status==="done"||t.status==="Готово"?"✓":"○"}</button><div class="task-copy"><b>${safe(t.title)}</b><small>${safe(t.detail)}</small></div><button class="task-state ${t.status==="done"||t.status==="Готово"?"done":t.status==="in_progress"||t.status==="В работе"?"working":t.status==="failed"?"failed":""}" data-cycle="${safe(t.id)}">${labels[t.status]||safe(t.status)}</button>${t.agentRunId&&["in_progress","queued"].includes(t.status)?`<button class="task-cancel" data-cancel-run="${safe(t.agentRunId)}">Остановить</button>`:""}</div>`;
+  $("#overview-tasks").innerHTML = tasks.slice(0,4).map(row).join("");
+  $("#all-tasks").innerHTML = tasks.map(row).join("");
+  const done = tasks.filter(t=>t.status==="done"||t.status==="Готово").length, open = tasks.length-done;
+  $("#task-count").textContent = tasks.length; $("#open-count").textContent = String(open).padStart(2,"0");
+  $("#total-count").textContent = `Всего задач: ${tasks.length}`;
+  const pct = tasks.length ? Math.round(done/tasks.length*100) : 0;
+  $("#progress").textContent = pct+"%"; $("#progress-bar").style.width = pct+"%";
+}
+function go(view){
+  document.querySelectorAll(".view").forEach(el=>el.classList.toggle("active",el.id==="view-"+view));
+  document.querySelectorAll(".nav-item").forEach(el=>el.classList.toggle("active",el.dataset.view===view));
+  const names={overview:"Обзор",tasks:"Задачи",chat:"Чат с агентом",projects:"Проекты"};
+  $("#crumb").textContent=names[view]||"Обзор";
+}
+function configReady(){
+  return Boolean(CONFIG.SUPABASE_URL && CONFIG.SUPABASE_ANON_KEY && CONFIG.API_URL &&
+    !/YOUR_|ВСТАВЬ|example\.com/i.test(CONFIG.SUPABASE_URL+CONFIG.SUPABASE_ANON_KEY+CONFIG.API_URL));
+}
+function setAuthUI(){
+  const ready=configReady() && supabase;
+  $("#auth-state").textContent = currentSession?.user?.email || (ready ? "Войдите, чтобы отправлять задачи ИИ" : "Добавьте настройки отдельного Supabase и Worker");
+  $("#auth-badge").textContent = currentSession ? "ВЫ ВОШЛИ" : ready ? "ГОТОВ КО ВХОДУ" : "НЕ НАСТРОЕН";
+  $("#google-login").hidden = Boolean(currentSession) || !ready;
+  $("#logout").hidden = !currentSession;
+  const patchButton=$("#propose-patch"); if(patchButton) patchButton.disabled=!(currentSession && lastSubmittedTask);
+}
+async function initAuth(){
+  if(!configReady() || !window.supabase?.createClient){ setAuthUI(); return; }
+  supabase = window.supabase.createClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_ANON_KEY, {
+    auth: { persistSession:true, autoRefreshToken:true, detectSessionInUrl:true }
+  });
+  const { data, error } = await supabase.auth.getSession();
+  if(error) throw error;
+  currentSession = data.session;
+  setAuthUI();
+  if(currentSession) await loadProjects();
+  supabase.auth.onAuthStateChange((_event, session)=>{
+    currentSession=session;
+    setAuthUI();
+    if(session) setTimeout(()=>loadProjects().catch(error=>{$("#auth-state").textContent="Ошибка загрузки проектов: "+error.message;}),0);
+    else {
+      projects=[]; activeProjectId=""; activeConversationId=null; messages=[];
+      tasks=initialTasks.map(task=>({...task})); save(); renderTasks(); renderMessages(); renderProjects();
+    }
+  });
+}
+async function loadProjects(){
+  if(!supabase||!currentSession)return;
+  const {data,error}=await supabase.from("projects").select("id,name,repository,created_at").order("created_at",{ascending:false});
+  if(error){$("#auth-state").textContent="Не удалось загрузить проекты: "+error.message;return;}
+  projects=data||[];
+  if(!projects.length){const seeded=await supabase.from("projects").insert({owner_id:currentSession.user.id,name:"MarginPilot",repository:"deadzello/marginpilot"}).select("id,name,repository,created_at").single();if(!seeded.error&&seeded.data)projects=[seeded.data];}
+  if(!projects.some(p=>p.id===activeProjectId))activeProjectId=projects[0]?.id||"";
+  renderProjects();
+  const {data:cloudTasks,error:taskError}=await supabase.from("tasks").select("id,title,status,project_id,created_at").order("created_at",{ascending:false}).limit(100);
+  if(!taskError&&cloudTasks){
+    const activeIds=cloudTasks.map(t=>t.id);
+    let runByTask={};
+    if(activeIds.length){
+      const {data:runs}=await supabase.from("agent_runs").select("id,task_id,status")
+        .in("task_id",activeIds).in("status",["planned","queued","running"]);
+      (runs||[]).forEach(run=>{runByTask[run.task_id]=run.id;});
+    }
+    tasks=cloudTasks.map(t=>({...t,agentRunId:runByTask[t.id]||null,detail:projects.find(p=>p.id===t.project_id)?.name||"Без проекта"}));
+    save();renderTasks();
+  }
+  await loadProjectHistory();
+}
+async function loadProjectHistory(preferredId=null){
+  if(!supabase||!currentSession)return;
+  const query=supabase.from("conversations").select("id,title,created_at").order("created_at",{ascending:false}).limit(30);
+  const {data:convs,error}=activeProjectId?await query.eq("project_id",activeProjectId):await query.is("project_id",null);
+  const list=$("#conversation-history");
+  if(list){
+    list.innerHTML='<option value="">Выберите историю чата</option>'+(convs||[]).map(c=>`<option value="${safe(c.id)}">${safe(c.title)} · ${new Date(c.created_at).toLocaleDateString("ru-RU")}</option>`).join("");
+  }
+  if(error){$("#auth-state").textContent="Не удалось загрузить историю: "+error.message;return;}
+  const selected=(convs||[]).find(c=>c.id===(preferredId||activeConversationId))||(convs||[])[0];
+  if(!selected){activeConversationId=null;messages=[];renderMessages();if(list)list.value="";return;}
+  activeConversationId=selected.id;
+  if(list)list.value=selected.id;
+  const {data:history,error:historyError}=await supabase.from("chat_messages").select("role,content,created_at").eq("conversation_id",activeConversationId).order("created_at",{ascending:true}).limit(100);
+  if(!historyError){messages=(history||[]).map(m=>({role:m.role==="user"?"Вы":"Vlad Dev AI",text:m.content}));renderMessages();}
+}
+async function startNewConversation(){
+  activeConversationId=null;messages=[];lastApprovalToken="";renderMessages();
+  const list=$("#conversation-history");if(list)list.value="";
+  $("#task-input")?.focus();
+}
+$("#active-project").addEventListener("change",()=>{activeProjectId=$("#active-project").value;activeConversationId=null;lastApprovalToken="";loadProjectHistory();});
+$("#conversation-history").addEventListener("change",()=>{const id=$("#conversation-history").value;if(id)loadProjectHistory(id);});
+$("#new-conversation").addEventListener("click",startNewConversation);
+$("#project-form").addEventListener("submit",async e=>{
+  e.preventDefault();if(!supabase||!currentSession){$("#auth-state").textContent="Сначала войдите через Google.";return;}
+  const name=$("#project-name").value.trim(),repository=$("#project-repo").value.trim();
+  if(!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)){alert("Укажите репозиторий в формате владелец/название.");return;}
+  const {data,error}=await supabase.from("projects").insert({owner_id:currentSession.user.id,name,repository}).select("id,name,repository,created_at").single();
+  if(error){$("#auth-state").textContent="Не удалось добавить проект: "+error.message;return;}
+  projects.unshift(data);activeProjectId=data.id;renderProjects();$("#project-form").reset();
+});
+document.addEventListener("click",e=>{const pick=e.target.closest("[data-select-project]");if(pick){activeProjectId=pick.dataset.selectProject;activeConversationId=null;renderProjects();loadProjectHistory();}});
+async function requestPlan(task){
+  if(!supabase || !currentSession) throw new Error("Сначала войдите через Google.");
+  const { data, error } = await supabase.auth.getSession();
+  if(error || !data.session?.access_token) throw new Error("Сессия истекла. Войдите снова.");
+  const response = await fetch(CONFIG.API_URL.replace(/\/$/,"")+"/api/agent/plan",{
+    method:"POST",
+    headers:{ "content-type":"application/json", "authorization":"Bearer "+data.session.access_token },
+    body:JSON.stringify({task,repo:selectedRepo()})
+  });
+  const result = await response.json().catch(()=>({}));
+  if(!response.ok) throw new Error(result.error || "Не удалось получить план от ИИ.");
+  return result;
+}
+
+async function startAgentRun(runId){
+  const {data,error}=await supabase.auth.getSession();
+  if(error || !data.session?.access_token) throw new Error("Сессия истекла. Войдите снова.");
+  const response=await fetch(CONFIG.API_URL.replace(/\/$/,"")+"/api/agent/start",{
+    method:"POST",
+    headers:{"content-type":"application/json","authorization":"Bearer "+data.session.access_token},
+    body:JSON.stringify({run_id:runId})
+  });
+  const result=await response.json().catch(()=>({}));
+  if(!response.ok) throw new Error(result.error||"Не удалось запустить фоновое выполнение.");
+  return result;
+}
+async function cancelAgentRunFromUI(runId,task){
+  if(!supabase||!currentSession||!runId)return;
+  const {data,error}=await supabase.auth.getSession();
+  if(error||!data.session?.access_token)throw new Error("Сессия истекла. Войдите снова.");
+  const response=await fetch(CONFIG.API_URL.replace(/\/$/,"")+"/api/agent/cancel",{
+    method:"POST",
+    headers:{"content-type":"application/json","authorization":"Bearer "+data.session.access_token},
+    body:JSON.stringify({run_id:runId})
+  });
+  const result=await response.json().catch(()=>({}));
+  if(!response.ok)throw new Error(result.error||"Не удалось остановить задачу.");
+  task.detail=result.message||"Остановка запрошена";
+  if(result.status==="cancelled")task.status="cancelled";
+  save();renderTasks();
+}
+async function watchAgentRun(runId,task,attempt=0){
+  if(!supabase || attempt>=120) return;
+  const {data:run,error}=await supabase.from("agent_runs")
+    .select("status,progress,current_phase,result,error_message")
+    .eq("id",runId).single();
+  if(error || !run) return;
+  const {data:steps}=await supabase.from("agent_run_steps")
+    .select("step_number,title,status")
+    .eq("run_id",runId).order("step_number");
+  const stepRows=Array.isArray(steps)?steps:[];
+  const completed=stepRows.filter(step=>step.status==="completed").length;
+  task.status=run.status==="completed"?"done":run.status==="cancelled"?"cancelled":run.status==="failed"?"failed":"in_progress";
+  task.detail=stepRows.length
+    ? completed+"/"+stepRows.length+" этапов · "+(run.current_phase||run.status)
+    : (run.current_phase||run.status);
+  save();renderTasks();
+  if(["completed","failed","cancelled","awaiting_approval"].includes(run.status)){
+    const finalText=run.status==="completed"
+      ? "Задача выполнена.\n\n"+(run.result||"Этапы завершены.")
+      : "Выполнение остановлено: "+(run.error_message||run.current_phase||run.status);
+    messages.push({role:"Vlad Dev AI",text:finalText});
+    await saveChatMessage("assistant",finalText,task.id);
+    renderMessages();
+    return;
+  }
+  setTimeout(()=>watchAgentRun(runId,task,attempt+1),5000);
+}
+
+document.addEventListener("click",async e=>{
+  const nav=e.target.closest("[data-view]"); if(nav) go(nav.dataset.view);
+  const shortcut=e.target.closest("[data-go]"); if(shortcut) go(shortcut.dataset.go);
+  const cancel=e.target.closest("[data-cancel-run]");
+  if(cancel){
+    const task=tasks.find(item=>String(item.agentRunId)===String(cancel.dataset.cancelRun));
+    cancel.disabled=true;cancel.textContent="Останавливаю…";
+    try{await cancelAgentRunFromUI(cancel.dataset.cancelRun,task);}
+    catch(error){if(task)task.detail="Ошибка остановки: "+error.message;save();renderTasks();}
+  }
+  const cycle=e.target.closest("[data-cycle]"); if(cycle){
+    const id=cycle.dataset.cycle, current=tasks.find(t=>String(t.id)===String(id));
+    const normalized=current?.status==="В очереди"?"queued":current?.status==="В работе"?"in_progress":current?.status==="Готово"?"done":current?.status;
+    const next=normalized==="queued"?"in_progress":normalized==="in_progress"?"done":"queued";
+    tasks=tasks.map(t=>String(t.id)!==String(id)?t:{...t,status:next});save();renderTasks();
+    if(supabase&&currentSession&&!String(id).startsWith("local-")){const {error}=await supabase.from("tasks").update({status:next}).eq("id",id);if(error)$("#auth-state").textContent="Не удалось обновить статус задачи: "+error.message;}
+  }
+  if(e.target.closest("#google-login")){
+    if(!supabase) return;
+    const redirectTo=window.location.origin+window.location.pathname;
+    const {error}=await supabase.auth.signInWithOAuth({provider:"google",options:{redirectTo}});
+    if(error) $("#auth-state").textContent="Ошибка входа: "+error.message;
+  }
+  if(e.target.closest("#logout") && supabase){
+    await supabase.auth.signOut(); currentSession=null; setAuthUI();
+  }
+});
+$("#task-form").addEventListener("submit",async e=>{
+  e.preventDefault(); const input=$("#task-input"), value=input.value.trim(); if(!value)return;
+  lastSubmittedTask=value;
+  lastApprovalToken="";
+  const applyButton=$("#apply-patch"); if(applyButton){applyButton.hidden=true;applyButton.disabled=true;}
+  const patchButton=$("#propose-patch"); if(patchButton){patchButton.disabled=!(supabase && currentSession && activeProject());patchButton.textContent="Подготовить diff"}
+  const task={id:`local-${Date.now()}`,title:value,detail:"Добавлено из чата · "+(currentSession?"ожидает ответа ИИ":"локальная очередь"),status:"В очереди",tag:"Новая задача"};
+  tasks.unshift(task); save(); renderTasks(); input.value=""; go("chat");
+  let cloudTaskId=null,agentRunId=null;
+  if(supabase && currentSession){
+    try{
+      const {data,error}=await supabase.from("tasks").insert({owner_id:currentSession.user.id,project_id:activeProjectId||null,title:value,status:"queued"}).select("id").single();
+      if(error)throw error;cloudTaskId=data.id;task.id=cloudTaskId;save();
+      await ensureConversation(value);await saveChatMessage("user",value,cloudTaskId);
+      const {data:run,error:runError}=await supabase.from("agent_runs").insert({
+        owner_id:currentSession.user.id,task_id:cloudTaskId,conversation_id:activeConversationId,
+        goal:value,status:"planning",current_phase:"Подготовка плана"
+      }).select("id").single();
+      if(runError) console.warn("Agent run persistence unavailable:",runError.message);
+      else {agentRunId=run.id;task.agentRunId=agentRunId;}
+    }catch(error){messages.push({role:"Vlad Dev AI",text:"Не удалось сохранить задачу в облаке: "+error.message});renderMessages();return;}
+  }
+  messages.push({role:"Вы",text:value});
+  if(!supabase || !currentSession){
+    if(localAIEngine && localAIReady){
+      messages.push({role:"Vlad Dev AI",text:"Думаю локально…"});renderMessages();
+      localAIGenerating=true;localAIWasStopped=false;$("#stop-local-ai").hidden=false;
+      try{
+        const answer=await askLocalAI(value,partial=>{
+          messages[messages.length-1]={role:"Vlad Dev AI",text:partial};renderMessages();
+        });
+        messages[messages.length-1]={role:"Vlad Dev AI",text:answer||"Генерация остановлена."};
+        task.detail=localAIWasStopped?"Генерация остановлена пользователем":"Ответ получен локальной моделью";task.status=localAIWasStopped?"cancelled":"done";save();renderTasks();
+        $("#ai-result-panel").hidden=false;$("#ai-result").textContent=messages[messages.length-1].text;
+      }catch(error){messages[messages.length-1]={role:"Vlad Dev AI",text:"Ошибка локальной модели: "+error.message};}
+      finally{localAIGenerating=false;$("#stop-local-ai").hidden=true;renderMessages();}
+    }else{
+      messages.push({role:"Vlad Dev AI",text:"Задачу сохранил локально. Чтобы получать ответы, сначала нажмите «Запустить локальный ИИ» выше. Это бесплатно, без аккаунта и без API-ключа."});
+    }
+  } else {
+    messages.push({role:"Vlad Dev AI",text:"Запрашиваю план выполнения…"});
+    renderMessages();
+    try {
+      const result=await requestPlan(value);
+      const plan=result.plan || "Модель не вернула план.";
+      const inspected=result.inspected;
+      const fileNote=inspected?.files?.length
+        ? "\n\nФайлы, реально переданные модели: "+inspected.files.join(", ")
+        : "\n\nИсходный код репозитория не передавался модели.";
+      const steps=Array.isArray(result.steps)?result.steps.slice(0,8):[];
+      const stepsNote=steps.length?"\n\nЭТАПЫ РАБОТЫ (пока запланированы, не выполнены):\n"+steps.map((step,index)=>(index+1)+". "+step.title+(step.details?"\n   "+step.details:"")).join("\n"):"";
+      const planText=plan+stepsNote+fileNote;
+      messages[messages.length-1]={role:"Vlad Dev AI",text:planText};
+      await saveChatMessage("assistant",planText,cloudTaskId);
+      task.detail=inspected?.file_count
+        ? `Проанализировано файлов: ${inspected.file_count} · без изменений`
+        : "План получен · исходники не анализировались";
+      task.status="in_progress"; save(); renderTasks();
+      if(cloudTaskId) await supabase.from("tasks").update({status:"in_progress",plan:planText.slice(0,30000)}).eq("id",cloudTaskId);
+      if(agentRunId){
+        const steps=Array.isArray(result.steps)?result.steps.slice(0,8):[];
+        let stepsSaved=true;
+        if(steps.length){
+          const {error:stepError}=await supabase.from("agent_run_steps").insert(steps.map((step,index)=>({
+            owner_id:currentSession.user.id,run_id:agentRunId,step_number:index+1,
+            title:String(step.title||"Этап "+(index+1)).slice(0,200),
+            details:typeof step.details==="string"?step.details.slice(0,4000):null,status:"queued"
+          })));
+          if(stepError){stepsSaved=false;console.warn("Agent step persistence unavailable:",stepError.message);}
+        }
+        await supabase.from("agent_runs").update({status:"planned",result:planText.slice(0,30000),current_phase:steps.length?"План разбит на "+steps.length+" этапов":"Ответ подготовлен",progress:steps.length?15:20,finished_at:null}).eq("id",agentRunId);
+        if(steps.length && stepsSaved){
+          task.detail="План сохранён · запуск очереди…";
+          try{
+            await startAgentRun(agentRunId);
+            task.detail="В очереди · этапов: "+steps.length;
+            watchAgentRun(agentRunId,task);
+          }catch(startError){
+            task.detail="План сохранён · запуск не выполнен: "+startError.message;
+          }
+        }else if(steps.length){
+          task.detail="План сохранён, но этапы не удалось записать · запуск отменён";
+        }
+      }
+      $("#ai-result-panel").hidden=false; $("#ai-result").textContent=planText;
+    } catch(error) {
+      messages[messages.length-1]={role:"Vlad Dev AI",text:"Не удалось получить план: "+error.message};
+      await saveChatMessage("assistant","Не удалось получить план: "+error.message,cloudTaskId);
+      if(agentRunId) await supabase.from("agent_runs").update({status:"failed",error_message:String(error.message).slice(0,1000),current_phase:"Ошибка",finished_at:new Date().toISOString()}).eq("id",agentRunId);
+    }
+  }
+  renderMessages();
+});
+function renderMessages(){
+  try{localStorage.setItem("vda.messages",JSON.stringify(messages.slice(-100)));}catch(error){console.warn("Не удалось сохранить историю чата:",error);}
+  $("#messages").innerHTML=messages.map(m=>`<div class="message ${m.role==="Вы"?"user":""}"><b>${safe(m.role)}</b><p>${safe(m.text).replace(/\n/g,"<br>")}</p></div>`).join("");
+}
+$("#task-input").addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();$("#task-form").requestSubmit();}});
+
+// Authenticated text-document analysis (TXT, MD, CSV, TSV, JSON; max 18 KB).
+function bytesToBase64(bytes){
+  let binary="";
+  for(let offset=0;offset<bytes.length;offset+=0x8000) binary+=String.fromCharCode(...bytes.subarray(offset,offset+0x8000));
+  return btoa(binary);
+}
+$("#document-form").addEventListener("submit",async event=>{
+  event.preventDefault();
+  const file=$("#document-file").files?.[0],status=$("#document-status"),button=$("#analyze-document");
+  if(!file){status.textContent="Сначала выберите файл.";return;}
+  if(!/\.(txt|md|csv|tsv|json)$/i.test(file.name)){status.textContent="Поддерживаются только TXT, MD, CSV, TSV и JSON.";return;}
+  if(file.size>18*1024){status.textContent="Файл больше лимита 18 КБ. Уменьшите его и повторите.";return;}
+  if(file.size===0){status.textContent="Файл пустой.";return;}
+  if(localAIEngine&&localAIReady){
+    button.disabled=true;button.textContent="Анализирую локально…";status.textContent="Содержимое читается в браузере и не отправляется на сервер.";
+    try{
+      const content=await file.text();
+      const question=$("#document-question").value.trim()||"Кратко проанализируй документ, выдели ключевые данные, закономерности и практические выводы.";
+      const output=await askLocalAI("Имя файла: "+file.name+"\n\nЗАДАНИЕ: "+question+"\n\nСОДЕРЖИМОЕ ДОКУМЕНТА:\n"+content);
+      const transcript="Анализ файла: "+file.name+"\n\n"+output;
+      messages.push({role:"Вы",text:"Проанализируй локально файл: "+file.name},{role:"Vlad Dev AI",text:transcript});
+      renderMessages();$("#ai-result-panel").hidden=false;$("#ai-result").textContent=transcript;
+      status.textContent="Готово. Файл обработан локально.";$("#document-form").reset();
+    }catch(error){status.textContent="Ошибка локального анализа: "+error.message;}
+    finally{button.disabled=false;button.textContent="Анализировать файл";}
+    return;
+  }
+  if(!supabase||!currentSession){status.textContent="Запустите локальный ИИ выше, чтобы анализировать файлы без аккаунта.";return;}
+  button.disabled=true;button.textContent="Анализирую…";status.textContent="Передаю файл защищённому API. Файл не сохраняется в хранилище.";
+  try{
+    const bytes=new Uint8Array(await file.arrayBuffer());
+    const {data,error}=await supabase.auth.getSession();
+    if(error||!data.session?.access_token)throw new Error("Сессия истекла. Войдите снова.");
+    const response=await fetch(CONFIG.API_URL.replace(/\/$/,"")+"/api/agent/analyze-document",{
+      method:"POST",headers:{"content-type":"application/json","authorization":"Bearer "+data.session.access_token},
+      body:JSON.stringify({filename:file.name,content_base64:bytesToBase64(bytes),question:$("#document-question").value.trim()})
+    });
+    const result=await response.json().catch(()=>({}));
+    if(!response.ok)throw new Error(result.error||"Не удалось проанализировать файл.");
+    const output="АНАЛИЗ ФАЙЛА: "+result.filename+" ("+result.format+", "+result.bytes+" байт)\n\n"+result.answer;
+    await ensureConversation("Анализ документа: "+file.name);
+    messages.push({role:"Вы",text:"Проанализируй файл: "+file.name},{role:"Vlad Dev AI",text:output});
+    renderMessages();await saveChatMessage("user","Проанализируй файл: "+file.name);await saveChatMessage("assistant",output);
+    $("#ai-result-panel").hidden=false;$("#ai-result").textContent=output;
+    status.textContent="Готово. Результат добавлен в чат.";$("#document-form").reset();
+  }catch(error){status.textContent="Ошибка: "+error.message;}
+  finally{button.disabled=false;button.textContent="Анализировать файл";}
+});
+
+$("#propose-patch").addEventListener("click",async()=>{
+  if(!lastSubmittedTask || !supabase || !currentSession || !selectedRepo()) return;
+  const button=$("#propose-patch");
+  const applyButton=$("#apply-patch");
+  button.disabled=true; button.textContent="Готовлю diff…";
+  if(applyButton){applyButton.hidden=true;applyButton.disabled=true;}
+  lastApprovalToken="";
+  try {
+    const {data,error}=await supabase.auth.getSession();
+    if(error || !data.session?.access_token) throw new Error("Сессия истекла. Войдите снова.");
+    const response=await fetch(CONFIG.API_URL.replace(/\/$/,"")+"/api/agent/propose",{
+      method:"POST",headers:{"content-type":"application/json","authorization":"Bearer "+data.session.access_token},
+      body:JSON.stringify({task:lastSubmittedTask,repo:selectedRepo()})
+    });
+    const result=await response.json().catch(()=>({}));
+    if(!response.ok) throw new Error(result.error || "Не удалось подготовить diff.");
+    const proposal=result.proposal;
+    const details=(proposal.changes||[]).map(change=>"ФАЙЛ: "+change.path+"\nПРИЧИНА: "+change.reason+"\n\n"+change.unified_diff).join("\n\n------------------------------\n\n");
+    const checks=(proposal.checks||[]).map(item=>"• "+item).join("\n");
+    const applyNote=(proposal.changes||[]).length===0?"\n\nИзменения файлов не предложены.":result.can_apply?"\n\nПосле отдельного подтверждения можно создать ветку и Pull Request.":"\n\nПодключение прав на запись и ключа подтверждения не настроено. Доступен только просмотр diff.";
+    const output=proposal.summary+"\n\n"+(details||"Изменения файлов не предложены.")+(checks?"\n\nПРОВЕРКИ\n"+checks:"")+applyNote+"\n\nРЕЖИМ: ПРЕДПРОСМОТР. ИЗМЕНЕНИЯ ЕЩЁ НЕ ПРИМЕНЕНЫ.";
+    $("#ai-result-panel").hidden=false; $("#ai-result").textContent=output;
+    messages.push({role:"Vlad Dev AI · diff preview",text:output}); renderMessages();
+    await saveChatMessage("assistant",output);
+    lastApprovalToken=result.approval_token || "";
+    if(applyButton && result.can_apply && lastApprovalToken){
+      applyButton.hidden=false;applyButton.disabled=false;
+      applyButton.textContent="Подтвердить и создать Pull Request";
+    }
+    button.disabled=false;button.textContent="Обновить diff";
+  } catch(error) {
+    button.disabled=false; button.textContent="Повторить подготовку diff";
+    messages.push({role:"Vlad Dev AI",text:"Не удалось подготовить diff: "+error.message}); renderMessages();
+  }
+});
+$("#apply-patch").addEventListener("click",async()=>{
+  if(!lastApprovalToken || !supabase || !currentSession) return;
+  if(!window.confirm("Подтвердить создание отдельной GitHub-ветки и Pull Request? Основная ветка не изменится.")) return;
+  const button=$("#apply-patch");button.disabled=true;button.textContent="Создаю ветку и PR…";
+  try{
+    const {data,error}=await supabase.auth.getSession();
+    if(error || !data.session?.access_token) throw new Error("Сессия истекла. Войдите снова.");
+    const response=await fetch(CONFIG.API_URL.replace(/\/$/,"")+"/api/agent/apply",{
+      method:"POST",headers:{"content-type":"application/json","authorization":"Bearer "+data.session.access_token},
+      body:JSON.stringify({approval_token:lastApprovalToken})
+    });
+    const result=await response.json().catch(()=>({}));
+    if(!response.ok) throw new Error(result.error || "Не удалось создать Pull Request.");
+    const message="Создан Pull Request №"+result.pull_request_number+". Основная ветка не изменена и автоматического слияния не было.\n"+result.pull_request_url;
+    messages.push({role:"Vlad Dev AI",text:message});renderMessages();
+    await saveChatMessage("assistant",message);
+    $("#ai-result").textContent += "\n\n"+message;
+    button.textContent="Pull Request создан";
+    lastApprovalToken="";
+  }catch(error){
+    button.disabled=false;button.textContent="Повторить создание Pull Request";
+    messages.push({role:"Vlad Dev AI",text:"Не удалось применить одобренное изменение: "+error.message});renderMessages();
+  }
+});
+
+renderTasks();
+renderProjects();
+renderMessages();
+initAuth().catch(error=>{$("#auth-state").textContent="Не удалось инициализировать аккаунт: "+error.message;setAuthUI();});
