@@ -46,7 +46,7 @@
         throw new Error("Укажи корректный относительный путь к файлу.");
       const data=await api("/repos/"+repo()+"/contents/"+path.split("/").map(encodeURIComponent).join("/")+"?ref="+base());
       if(Array.isArray(data)||data.type!=="file"||!data.content)throw new Error("Указанный путь не является доступным текстовым файлом.");
-      const bytes=Uint8Array.from(atob(data.content.replace(/\\s/g,"")),c=>c.charCodeAt(0));
+      const bytes=Uint8Array.from(atob(data.content.replace(/\s/g,"")),c=>c.charCodeAt(0));
       loadedFile={path,sha:data.sha};
       $("gh-content").value=new TextDecoder("utf-8",{fatal:true}).decode(bytes);
       status("gh-status","Файл загружен: "+path+" · "+data.size+" байт.","success");
@@ -78,6 +78,40 @@
       status("gh-pr-status",e.message,"error");
     }finally{button.disabled=!ready();}
   });
+  // Read-only tools for the Groq agent. The token stays private in this closure.
+  const validPath=path=>{
+    const value=String(path||"").trim();
+    if(value.startsWith("/")||value.split("/").some(part=>part===".."||part==="."))throw new Error("Некорректный путь.");
+    return value;
+  };
+  window.MyAIGitHub={
+    isConnected:()=>ready()&&!!$("gh-repo")?.value.trim(),
+    async listFiles(path=""){
+      if(!ready())throw new Error("GitHub не подключён.");
+      const clean=validPath(path);
+      const suffix=clean?"/"+clean.split("/").map(encodeURIComponent).join("/"):"";
+      const data=await api("/repos/"+repo()+"/contents"+suffix+"?ref="+base());
+      if(!Array.isArray(data))throw new Error("Указанный путь не является папкой.");
+      return data.slice(0,100).map(item=>({name:item.name,path:item.path,type:item.type,size:item.size||0}));
+    },
+    async readFile(path){
+      if(!ready())throw new Error("GitHub не подключён.");
+      const clean=validPath(path);
+      if(!clean)throw new Error("Укажи путь к файлу.");
+      const data=await api("/repos/"+repo()+"/contents/"+clean.split("/").map(encodeURIComponent).join("/")+"?ref="+base());
+      if(Array.isArray(data)||data.type!=="file"||!data.content)throw new Error("Это не текстовый файл.");
+      if(data.size>24000)throw new Error("Файл слишком большой для чтения агентом (лимит 24 КБ).");
+      const bytes=Uint8Array.from(atob(data.content.replace(/\\s/g,"")),c=>c.charCodeAt(0));
+      return new TextDecoder("utf-8",{fatal:true}).decode(bytes).slice(0,24000);
+    },
+    async searchCode(query){
+      if(!ready())throw new Error("GitHub не подключён.");
+      const q=String(query||"").trim().slice(0,120);
+      if(!q)throw new Error("Пустой поисковый запрос.");
+      const data=await api("/search/code?q="+encodeURIComponent(q+" repo:"+$("gh-repo").value.trim())+"&per_page=8");
+      return (data.items||[]).map(item=>({path:item.path,url:item.html_url,repository:item.repository?.full_name}));
+    }
+  };
   window.addEventListener("pagehide",()=>{
     token="";const input=$("gh-token");if(input)input.value="";
   });
