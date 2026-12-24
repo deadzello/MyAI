@@ -22,7 +22,7 @@ let localAIBackend = "";
 
 /* Optional cloud model: key is memory-only and never persisted. */
 let cloudAIKey = "";
-const CLOUD_MODEL_ID = "nvidia/nemotron-3-ultra-550b-a55b:free";
+const CLOUD_MODEL_ID = "openai/gpt-oss-120b";
 const LOCAL_GPU_MODEL = "Qwen2-0.5B-Instruct-q4f16_1-MLC";
 const LOCAL_CPU_MODEL = "onnx-community/Qwen2.5-0.5B-Instruct";
 function setLocalAIStatus(message, state="idle"){
@@ -125,19 +125,17 @@ async function askLocalAI(prompt,onChunk=()=>{}){
   return answer||"Модель не вернула текстовый ответ.";
 }
 async function askCloudAI(prompt){
-  if(!cloudAIKey)throw new Error("Сначала добавьте ключ OpenRouter.");
+  if(!cloudAIKey)throw new Error("Сначала добавьте ключ Groq.");
   const system="Ты MyAI, русскоязычный универсальный ИИ-помощник. Отвечай естественно, точно и по делу. Для сложных задач рассуждай последовательно, проверяй допущения и разделяй факты и предположения. Не выдумывай источники, результаты поиска, доступ к файлам или выполненные действия. Если информации недостаточно, прямо скажи об этом. Учитывай историю диалога.";
   const history=messages.slice(-13,-1).filter(m=>m.role==="Вы"||m.role==="Vlad Dev AI"||String(m.role).startsWith("Vlad Dev AI")).map(m=>({
     role:m.role==="Вы"?"user":"assistant",
     content:String(m.text||"").slice(0,12000)
   }));
-  const response=await fetch("https://openrouter.ai/api/v1/chat/completions",{
+  const response=await fetch("https://api.groq.com/openai/v1/chat/completions",{
     method:"POST",
     headers:{
       "Authorization":"Bearer "+cloudAIKey,
       "Content-Type":"application/json",
-      "HTTP-Referer":"https://deadzello.github.io/MyAI/",
-      "X-Title":"MyAI"
     },
     body:JSON.stringify({
       model:CLOUD_MODEL_ID,
@@ -149,9 +147,9 @@ async function askCloudAI(prompt){
   const result=await response.json().catch(()=>({}));
   if(!response.ok){
     const detail=result?.error?.message||result?.message||("HTTP "+response.status);
-    if(response.status===401)throw new Error("OpenRouter отклонил ключ. Проверьте его в настройках облачного ИИ.");
-    if(response.status===402)throw new Error("Провайдер вернул ошибку доступа/баланса. Проверьте, что выбрана именно бесплатная модель.");
-    if(response.status===429)throw new Error("Достигнут бесплатный лимит OpenRouter. Попробуйте позже.");
+    if(response.status===401)throw new Error("Groq отклонил ключ. Проверьте его в настройках облачного ИИ.");
+    if(response.status===402)throw new Error("Проверьте доступность модели и статус бесплатного аккаунта Groq.");
+    if(response.status===429)throw new Error("Достигнут бесплатный лимит Groq. Подождите сброса квоты или проверьте лимиты аккаунта.");
     throw new Error("Ошибка облачной модели: "+detail);
   }
   const answer=result?.choices?.[0]?.message?.content;
@@ -165,12 +163,12 @@ function setCloudAIStatus(message,state="idle"){
 }
 $("#save-cloud-key")?.addEventListener("click",()=>{
   const field=$("#cloud-ai-key"),value=field?.value.trim()||"";
-  if(!value){setCloudAIStatus("Вставьте ключ OpenRouter.","error");return;}
-  if(!/^sk-or-v1-[A-Za-z0-9]+$/.test(value)){setCloudAIStatus("Формат ключа не похож на OpenRouter API key. Проверьте скопированный ключ.","error");return;}
+  if(!value){setCloudAIStatus("Вставьте ключ Groq.","error");return;}
+  if(!/^gsk_[A-Za-z0-9_-]+$/.test(value)){setCloudAIStatus("Формат ключа не похож на Groq API key (обычно начинается с gsk_). Проверьте скопированный ключ.","error");return;}
   cloudAIKey=value;
   field.value="";
   $("#forget-cloud-key").disabled=false;
-  setCloudAIStatus("Ключ принят и хранится только в памяти этой вкладки. Модель: Nemotron 3 Ultra 550B.","ready");
+  setCloudAIStatus("Ключ принят и хранится только в памяти этой вкладки. Модель: GPT-OSS 120B через Groq.","ready");
 });
 $("#forget-cloud-key")?.addEventListener("click",()=>{
   cloudAIKey="";
@@ -445,7 +443,7 @@ $("#task-form").addEventListener("submit",async e=>{
       try{
         const answer=await askCloudAI(value);
         messages[messages.length-1]={role:"Vlad Dev AI",text:answer};
-        task.detail="Ответ получен через OpenRouter · Nemotron 3 Ultra";task.status="done";save();renderTasks();
+        task.detail="Ответ получен через Groq · GPT-OSS 120B";task.status="done";save();renderTasks();
         $("#ai-result-panel").hidden=false;$("#ai-result").textContent=answer;
       }catch(error){messages[messages.length-1]={role:"Vlad Dev AI",text:"Ошибка облачного ИИ: "+error.message};task.detail="Ошибка облачного ИИ";task.status="failed";save();renderTasks();}
       finally{localAIGenerating=false;$("#stop-local-ai").hidden=true;renderMessages();}
