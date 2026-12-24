@@ -15,6 +15,7 @@ const $ = selector => document.querySelector(selector);
 let localAIEngine = null;
 let localAIReady = false;
 let localAIImport = null;
+let localCPUImport = null;
 let localAIGenerating = false;
 let localAIWasStopped = false;
 let localAIBackend = "";
@@ -43,9 +44,9 @@ async function checkLocalAICompatibility(){
 async function loadCPUFallback(reason){
   setLocalAIStatus(reason+" Переключаюсь на процессор (WASM). Это медленнее, зато не требует совместимой видеокарты.","loading");
   $("#load-local-ai").textContent="Загружаю CPU-модель…";
-  localAIImport=localAIImport||await import("https://esm.sh/@huggingface/transformers@3.8.1");
-  if(typeof localAIImport.pipeline!=="function")throw new Error("Не удалось загрузить CPU-движок Transformers.js.");
-  const pipeline=localAIImport.pipeline;
+  localCPUImport=localCPUImport||await import("https://esm.sh/@huggingface/transformers@3.8.1");
+  if(typeof localCPUImport.pipeline!=="function")throw new Error("Не удалось загрузить CPU-движок Transformers.js.");
+  const pipeline=localCPUImport.pipeline;
   localAIEngine=await pipeline("text-generation",LOCAL_CPU_MODEL,{
     dtype:"q4",
     progress_callback:updateModelProgress
